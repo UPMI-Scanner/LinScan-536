@@ -6,6 +6,8 @@ A lightweight, native Linux control panel, activity logger, UID alias manager, a
 
 ## What's New
 
+- **Multi-Day Freeze Fixes:** Non-blocking async audio pipes (`AsyncPipeSink`), background MP3 clip saving, 12s USB serial watchdog, and >95% fewer LCD/VU redraws.
+- **Resource & Database Hardening:** Bounded serial queue, 2,000-row UID cap, zombie-free process cleanup, and batched SQLite WAL pruning.
 - **USB-First Control & Live Switching:** Defaults to USB serial (`● USB CTRL`) and switches safely to Wi-Fi UDP (`● WIFI CTRL`) with a live badge (`[USB: ttyACM0]` / `[WIFI: IP]`).
 - **Upgraded Wi-Fi UDP & RTSP Audio:** Built-in `WIFI SETUP` test (`Test Wi-Fi`), UFW-friendly ports (`50538-50539`), clean `TEARDOWN`, auto-reconnect, and a 0.5s pre-roll buffer.
 - **Live Wi-Fi Speaker Monitor (`LISTEN`):** Stream real-time scanner audio over Wi-Fi via `ffplay` with or without recording MP3s.

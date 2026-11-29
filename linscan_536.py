@@ -44,6 +44,8 @@ DEFAULT_RTP_CLIENT_PORT = 50538  # Even/odd pair 50538-50539 (friendly for UFW r
 RTSP_KEEPALIVE_DEFAULT_SEC = 15.0
 RTSP_STALL_TIMEOUT_SEC = 10.0
 UDP_NO_REPLY_TIMEOUT_SEC = 8.0
+USB_NO_REPLY_TIMEOUT_SEC = 12.0
+MAX_UID_ROWS = 2000
 PRE_ROLL_MAX_BYTES = 4000  # ~0.5 sec of 8kHz 8-bit mu-law audio
 MAX_LOG_ROWS = 1000
 MAX_HISTORY_ROWS = 2500
@@ -500,6 +502,7 @@ class SerialManager(threading.Thread):
         self.udp_warned = False
         self.udp_reconnect_after = 30.0
         self.udp_verified = False
+        self.last_serial_rx = 0.0
 
     def configure_transport(self, scanner_ip: str, prefer_udp: bool, udp_port: int = UDP_SCANNER_PORT):
         """Thread-safely switch between USB Serial and Wi-Fi UDP transport."""
@@ -513,10 +516,18 @@ class SerialManager(threading.Thread):
         """Enqueue a command to be sent asynchronously to the scanner."""
         self.cmd_queue.put(cmd)
 
+    def _put_q(self, item):
+        try: self.data_queue.put_nowait(item)
+        except queue.Full:
+            try: self.data_queue.get_nowait()
+            except queue.Empty: pass
+            try: self.data_queue.put_nowait(item)
+            except queue.Full: pass
+
     def _emit_link(self, badge_text: str, badge_color: str, status_text: str | None = None, status_color: str | None = None):
-        self.data_queue.put(("LINK", (badge_text, badge_color)))
+        self._put_q(("LINK", (badge_text, badge_color)))
         if status_text is not None and status_color is not None:
-            self.data_queue.put(("STATUS", (status_text, status_color)))
+            self._put_q(("STATUS", (status_text, status_color)))
 
     def _write_raw(self, payload: bytes):
         if self.udp_sock and self._active_ip:
@@ -597,6 +608,7 @@ class SerialManager(threading.Thread):
                     for p in ports:
                         try:
                             self.ser = serial.Serial(p, BAUD_RATE, timeout=0.05, write_timeout=0.2)
+                            self.last_serial_rx = time.time()
                             self.serial_buffer = b""
                             port_name = Path(p).name
                             self._emit_link(f"USB: {port_name}", "#39FF14", f"CONNECTED ({port_name})", "#39FF14")
@@ -668,7 +680,7 @@ class SerialManager(threading.Thread):
                         self.udp_buffer += raw_pkt
                         lines, self.udp_buffer = self._drain_buffer_lines(self.udp_buffer)
                         for line in lines:
-                            self.data_queue.put(("RAW", line))
+                            self._put_q(("RAW", line))
                 except socket.timeout:
                     silence = time.time() - self.last_udp_rx
                     if not self.udp_warned and silence > UDP_NO_REPLY_TIMEOUT_SEC:
@@ -691,10 +703,14 @@ class SerialManager(threading.Thread):
                 try:
                     if self.ser.in_waiting:
                         chunk = self.ser.read(self.ser.in_waiting)
+                        if chunk: self.last_serial_rx = time.time()
                         self.serial_buffer += chunk
                         lines, self.serial_buffer = self._drain_buffer_lines(self.serial_buffer)
                         for line in lines:
-                            self.data_queue.put(("RAW", line))
+                            self._put_q(("RAW", line))
+                    elif self.last_serial_rx and (time.time() - self.last_serial_rx > USB_NO_REPLY_TIMEOUT_SEC):
+                        logging.warning("USB serial silent >%.0fs; reconnecting", USB_NO_REPLY_TIMEOUT_SEC)
+                        self._close_transports(); self._wait_retry(1.0); continue
                 except Exception as err:
                     logging.warning("Serial read error: %s", err)
                     self._close_transports()
@@ -798,7 +814,7 @@ class USBRecordingEngine(threading.Thread):
                 self.ffmpeg_proc.wait(timeout=2)
             except Exception:
                 try:
-                    self.ffmpeg_proc.kill()
+                    self.ffmpeg_proc.kill(); self.ffmpeg_proc.wait(timeout=1.0)
                 except Exception:
                     pass
             self.ffmpeg_proc = None
@@ -884,175 +900,103 @@ class RTSPAudioEngine(threading.Thread):
                 pass
 
     def _spawn_session_encoder_unlocked(self):
-        if not self.mp3_path or not shutil.which("ffmpeg"):
-            return
-        audio_filter = (
-            "volume=3.0,"
-            "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-42dB:"
-            "stop_periods=-1:stop_duration=1.0:stop_threshold=-42dB,"
-            "dynaudnorm=f=150:g=15"
-        )
-        ffmpeg_cmd = [
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", "-y",
-            "-f", "mulaw", "-ar", "8000", "-ac", "1", "-i", "pipe:0",
-            "-af", audio_filter, "-c:a", "libmp3lame", "-b:a", "64k", str(self.mp3_path)
-        ]
-        try:
-            self.ffmpeg_proc = subprocess.Popen(
-                ffmpeg_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
-        except OSError as err:
-            logging.error("Failed to start RTSP FFmpeg encoder: %s", err)
-            self.ffmpeg_proc = None
+        if not self.mp3_path or not shutil.which("ffmpeg"): return
+        af = "volume=3.0,silenceremove=start_periods=1:start_duration=0.05:start_threshold=-42dB:stop_periods=-1:stop_duration=1.0:stop_threshold=-42dB,dynaudnorm=f=150:g=15"
+        cmd = ["ffmpeg","-nostdin","-hide_banner","-loglevel","warning","-y","-f","mulaw","-ar","8000","-ac","1","-i","pipe:0","-af",af,"-c:a","libmp3lame","-b:a","64k",str(self.mp3_path)]
+        try: self.ffmpeg_proc = linscan_pro.AsyncPipeSink(cmd)
+        except OSError as err: logging.error("RTSP FFmpeg failed: %s", err); self.ffmpeg_proc = None
 
     def _spawn_monitor_unlocked(self):
-        if not self.live_monitor or not shutil.which("ffplay"):
-            return
-        if self.monitor_proc and self.monitor_proc.poll() is None:
-            return
-        mon_cmd = [
-            "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
-            "-fflags", "nobuffer", "-flags", "low_delay",
-            "-f", "mulaw", "-ar", "8000", "-ac", "1", "-i", "pipe:0"
-        ]
-        try:
-            self.monitor_proc = subprocess.Popen(
-                mon_cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-            )
-        except OSError as err:
-            logging.warning("Failed to start ffplay live monitor: %s", err)
-            self.monitor_proc = None
+        if not self.live_monitor or not shutil.which("ffplay"): return
+        if self.monitor_proc and self.monitor_proc.alive: return
+        cmd = ["ffplay","-nodisp","-autoexit","-loglevel","quiet","-fflags","nobuffer","-flags","low_delay","-f","mulaw","-ar","8000","-ac","1","-i","pipe:0"]
+        try: self.monitor_proc = linscan_pro.AsyncPipeSink(cmd, max_chunks=40)
+        except OSError as err: logging.warning("ffplay failed: %s", err); self.monitor_proc = None
 
-    def _close_proc(self, proc: subprocess.Popen | None):
-        if not proc:
-            return
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-            proc.wait(timeout=1.5)
-        except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+    def _close_proc(self, proc, wait: bool = False):
+        if proc: proc.close(wait=wait)
 
     def set_live_monitor(self, enabled: bool):
-        """Toggle live speaker playback without interrupting RTSP stream."""
+        old = None
         with self.proc_lock:
             self.live_monitor = enabled
-            if enabled:
-                self._spawn_monitor_unlocked()
-            else:
-                proc = self.monitor_proc
-                self.monitor_proc = None
-                self._close_proc(proc)
+            if enabled: self._spawn_monitor_unlocked()
+            else: old, self.monitor_proc = self.monitor_proc, None
+        if old: old.close(wait=False)
 
     def start_session_recording(self, mp3_path: Path):
-        """Attach session MP3 recording to an already-running RTSP stream."""
         with self.proc_lock:
-            if self.ffmpeg_proc and self.ffmpeg_proc.poll() is None:
-                return
-            self.mp3_path = mp3_path
-            self.start_time = datetime.datetime.now()
+            if self.ffmpeg_proc and self.ffmpeg_proc.alive: return
+            self.mp3_path, self.start_time = mp3_path, datetime.datetime.now()
             self._spawn_session_encoder_unlocked()
 
     def stop_session_recording(self):
-        """Detach and finalize session MP3 recording while keeping live monitor active."""
         with self.proc_lock:
-            proc = self.ffmpeg_proc
-            self.ffmpeg_proc = None
-            path_to_finalize = self.mp3_path
-            self.mp3_path = None
-        self._close_proc(proc)
-        self._finalize_session_file(path_to_finalize)
+            proc, self.ffmpeg_proc = self.ffmpeg_proc, None
+            path_f, self.mp3_path = self.mp3_path, None
+        def _fin():
+            if proc: proc.close(wait=True)
+            self._finalize_session_file(path_f)
+        threading.Thread(target=_fin, daemon=True).start()
 
     def start_call_clip(self, clip_path: Path):
-        """Start capturing an individual per-transmission MP3 clip with pre-roll buffer."""
+        old = None
         with self.proc_lock:
-            self._close_clip_unlocked()
-            if not shutil.which("ffmpeg"):
-                return
-            self.clip_path = clip_path
-            cmd = [
-                "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                "-f", "mulaw", "-ar", "8000", "-ac", "1", "-i", "pipe:0",
-                "-af", "volume=3.0,dynaudnorm=f=150:g=15",
-                "-c:a", "libmp3lame", "-b:a", "64k", str(clip_path)
-            ]
-            try:
-                self.clip_proc = subprocess.Popen(
-                    cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-                )
-                # Flush 0.5s pre-roll buffer so opening syllable isn't clipped
-                if self.clip_proc.stdin and self.pre_roll:
-                    self.clip_proc.stdin.write(b"".join(self.pre_roll))
-                    self.clip_proc.stdin.flush()
-            except OSError as err:
-                logging.warning("Failed to start per-call clip encoder: %s", err)
-                self.clip_proc = None
+            old, self.clip_proc, self.clip_path = self.clip_proc, None, None
+            if shutil.which("ffmpeg"):
+                cmd = ["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-y","-f","mulaw","-ar","8000","-ac","1","-i","pipe:0","-af","volume=3.0,dynaudnorm=f=150:g=15","-c:a","libmp3lame","-b:a","64k",str(clip_path)]
+                try:
+                    self.clip_path = clip_path; self.clip_proc = linscan_pro.AsyncPipeSink(cmd)
+                    if self.pre_roll: self.clip_proc.push(b"".join(self.pre_roll))
+                except OSError as err: logging.warning("Clip start failed: %s", err); self.clip_proc = None
+        if old: old.close(wait=False)
 
     def finalize_call_clip(self) -> Path | None:
-        """Close the active per-transmission MP3 clip and return its path if valid."""
-        with self.proc_lock:
-            return self._close_clip_unlocked()
-
-    def _close_clip_unlocked(self) -> Path | None:
-        saved_path = self.clip_path
-        proc = self.clip_proc
-        self.clip_proc = None
-        self.clip_path = None
-        self._close_proc(proc)
-        if saved_path and saved_path.exists():
+        with self.proc_lock: proc, path = self.clip_proc, self.clip_path; self.clip_proc = self.clip_path = None
+        if proc: proc.close(wait=True)
+        if path and path.exists():
             try:
-                if saved_path.stat().st_size < 2048:
-                    saved_path.unlink()
-                    return None
-                return saved_path
-            except OSError:
-                return None
+                if path.stat().st_size < 2048: path.unlink(); return None
+                return path
+            except OSError: return None
         return None
 
+    def finalize_call_clip_async(self, final_name: str, skip_del: bool, on_done):
+        with self.proc_lock: proc, path = self.clip_proc, self.clip_path; self.clip_proc = self.clip_path = None
+        if not proc and not path: return
+        def _fin():
+            if proc: proc.close(wait=True)
+            saved = None
+            if path and path.exists():
+                try:
+                    if skip_del or path.stat().st_size < 2048: path.unlink()
+                    else:
+                        dst = path.parent / final_name if final_name else path
+                        if dst != path: path.rename(dst)
+                        saved = dst
+                except OSError: pass
+            if on_done: on_done(saved)
+        threading.Thread(target=_fin, daemon=True).start()
+
     def _append_pre_roll(self, chunk: bytes):
-        self.pre_roll.append(chunk)
-        self.pre_roll_bytes += len(chunk)
+        self.pre_roll.append(chunk); self.pre_roll_bytes += len(chunk)
         while self.pre_roll_bytes > PRE_ROLL_MAX_BYTES and len(self.pre_roll) > 1:
-            dropped = self.pre_roll.popleft()
-            self.pre_roll_bytes -= len(dropped)
+            self.pre_roll_bytes -= len(self.pre_roll.popleft())
 
     def _feed_audio_chunk(self, audio_chunk: bytes):
         self.current_vu_level = compute_mulaw_vu(audio_chunk)
-        self.last_vu_time = time.time()
-        self.rtp_rx_bytes += len(audio_chunk)
-
+        self.last_vu_time = time.time(); self.rtp_rx_bytes += len(audio_chunk)
+        dead = []
         with self.proc_lock:
             self._append_pre_roll(audio_chunk)
-
-            if self.ffmpeg_proc and self.ffmpeg_proc.stdin:
-                try:
-                    self.ffmpeg_proc.stdin.write(audio_chunk)
-                    self.ffmpeg_proc.stdin.flush()
-                except (BrokenPipeError, OSError):
-                    logging.warning("Session FFmpeg pipe broke; restarting encoder")
-                    self._close_proc(self.ffmpeg_proc)
-                    self.ffmpeg_proc = None
-                    if self.mp3_path:
-                        self._spawn_session_encoder_unlocked()
-
-            if self.monitor_proc and self.monitor_proc.stdin:
-                try:
-                    self.monitor_proc.stdin.write(audio_chunk)
-                    self.monitor_proc.stdin.flush()
-                except (BrokenPipeError, OSError):
-                    self._close_proc(self.monitor_proc)
-                    self.monitor_proc = None
-
-            if self.clip_proc and self.clip_proc.stdin:
-                try:
-                    self.clip_proc.stdin.write(audio_chunk)
-                    self.clip_proc.stdin.flush()
-                except (BrokenPipeError, OSError):
-                    self._close_proc(self.clip_proc)
-                    self.clip_proc = None
+            if self.ffmpeg_proc and not self.ffmpeg_proc.push(audio_chunk):
+                dead.append(self.ffmpeg_proc); self.ffmpeg_proc = None
+                if self.mp3_path: self._spawn_session_encoder_unlocked()
+            if self.monitor_proc and not self.monitor_proc.push(audio_chunk):
+                dead.append(self.monitor_proc); self.monitor_proc = None
+            if self.clip_proc and not self.clip_proc.push(audio_chunk):
+                dead.append(self.clip_proc); self.clip_proc = None
+        for d in dead: d.close(wait=False)
 
     def _send_teardown_locked_worker(self):
         """Send RFC-compliant Session-authenticated TEARDOWN from the worker thread."""
@@ -1290,8 +1234,8 @@ class RTSPAudioEngine(threading.Thread):
             path_to_finalize = self.mp3_path
             self.ffmpeg_proc = self.monitor_proc = None
             self.mp3_path = None
-        self._close_proc(ff_proc)
-        self._close_proc(mon_proc)
+        self._close_proc(ff_proc, wait=True)
+        self._close_proc(mon_proc, wait=True)
         self._finalize_session_file(path_to_finalize)
         self._notify_status("OFF")
 
@@ -1414,6 +1358,7 @@ class VirtualScanner(tk.Tk):
         self._hidden = {}
         self._last_web_sync = 0.0
         self._last_vu = None
+        self._last_prune = 0.0
         self.call_store = linscan_pro.CallStore(CONFIG_DIR / 'history.db')
 
         self.current_uid = ""
@@ -1480,7 +1425,7 @@ class VirtualScanner(tk.Tk):
         self._build_ui()
         linscan_pro.restore_history(self)
 
-        self.serial_queue: queue.Queue = queue.Queue()
+        self.serial_queue: queue.Queue = queue.Queue(maxsize=600)
         self.serial_manager = SerialManager(
             self.serial_queue, scanner_ip=self.scanner_ip, prefer_udp=self.prefer_udp_control
         )
@@ -2224,9 +2169,7 @@ class VirtualScanner(tk.Tk):
         mod_final = self.current_mod.strip()
         call_start = self.current_call_start
 
-        saved_clip: Path | None = None
-        if self.rtsp_engine and self.record_enabled:
-            saved_clip = self.rtsp_engine.finalize_call_clip()
+        has_clip = bool(self.rtsp_engine and self.record_enabled and self.current_clip_path)
 
         self.active_call = False
         self.current_uid = ""
@@ -2253,9 +2196,7 @@ class VirtualScanner(tk.Tk):
 
         elapsed = max(0.0, time.time() - call_start) if call_start is not None else 0.0
         if self.skip_short_calls and elapsed < 2.0:
-            if saved_clip and saved_clip.exists():
-                try: saved_clip.unlink()
-                except OSError: pass
+            if has_clip and self.rtsp_engine: self.rtsp_engine.finalize_call_clip_async('', True, None)
             return
         self.call_times[tg_key] = self.call_times.get(tg_key, 0.0) + elapsed
         self.tg_hits[tg_key] = self.tg_hits.get(tg_key, 0) + 1
@@ -2274,22 +2215,7 @@ class VirtualScanner(tk.Tk):
         full_ts_str = now_dt.strftime("%Y-%m-%d %I:%M:%S %p")
         freq_mod_display = f"{freq_final} {mod_final}".strip() if freq_final else mod_final
 
-        clip_label = ""
-        if saved_clip and saved_clip.exists():
-            meta_name = (
-                f"{now_dt.strftime('%Y%m%d_%H%M%S')}_"
-                f"{sanitize_filename_token(dept_final, 'DEPT')}_"
-                f"{sanitize_filename_token(chan_final, 'CHAN')}_"
-                f"{sanitize_filename_token(tgid_final, 'CONV')}.mp3"
-            )
-            final_clip_path = saved_clip.parent / meta_name
-            try:
-                saved_clip.rename(final_clip_path)
-                saved_clip = final_clip_path
-                threading.Thread(target=self.prune_audio_storage, daemon=True).start()
-            except OSError:
-                pass
-            clip_label = f"▶ {saved_clip.name}"
+        clip_label = "⏳ saving..." if has_clip else ""
 
         uid_display = self.format_uid_display(uid_final)
 
@@ -2329,8 +2255,6 @@ class VirtualScanner(tk.Tk):
                 call_dur_str, clip_label
             )
             self.hist_tree.insert("", 0, iid=hist_id, values=hist_vals, tags=(row_tag,))
-            if saved_clip:
-                self.history_clips[hist_id] = str(saved_clip)
             hist_children = self.hist_tree.get_children()
             if len(hist_children) > MAX_HISTORY_ROWS:
                 old_h = hist_children[-1]
@@ -2351,7 +2275,15 @@ class VirtualScanner(tk.Tk):
                     self.uid_tree.move(uid_final, "", 0)
                 else:
                     self.uid_tree.insert("", 0, iid=uid_final, values=uid_vals, tags=(row_tag,))
-            self.call_store.add_call((full_ts_str, now_str, sys_final, dept_final, chan_final, freq_mod_display, tgid_final, uid_final, elapsed, str(saved_clip) if saved_clip else "", row_tag))
+                    uc = self.uid_tree.get_children()
+                    if len(uc) > MAX_UID_ROWS: self.uid_tree.delete(uc[-1]); self.uid_hits.pop(uc[-1], None)
+            db_rid = self.call_store.add_call((full_ts_str, now_str, sys_final, dept_final, chan_final, freq_mod_display, tgid_final, uid_final, elapsed, "", row_tag))
+            if has_clip and self.rtsp_engine:
+                mn = f"{now_dt.strftime('%Y%m%d_%H%M%S')}_{sanitize_filename_token(dept_final,'DEPT')}_{sanitize_filename_token(chan_final,'CHAN')}_{sanitize_filename_token(tgid_final,'CONV')}.mp3"
+                def _cb(sp, hid=hist_id, rid=db_rid):
+                    try: self.serial_queue.put_nowait(("CLIP_READY", (hid, rid, str(sp) if sp else "")))
+                    except queue.Full: pass
+                self.rtsp_engine.finalize_call_clip_async(mn, False, _cb)
         except Exception as e:
             logging.warning("Error writing row to activity log: %s", e)
 
@@ -2389,7 +2321,8 @@ class VirtualScanner(tk.Tk):
         self.save_config()
     def stop_playback(self):
         if self.playback_proc and self.playback_proc.poll() is None:
-            try: self.playback_proc.terminate()
+            try:
+                self.playback_proc.terminate(); self.playback_proc.wait(timeout=0.5)
             except Exception: pass
     def _apply_live_filter(self):
         q = self.filter_entry.get()
@@ -2415,12 +2348,23 @@ class VirtualScanner(tk.Tk):
         latest_gsi = None
         now = time.time()
 
-        while not self.serial_queue.empty():
+        drained = 0
+        while drained < 150 and not self.serial_queue.empty():
+            drained += 1
             try:
                 item = self.serial_queue.get_nowait()
                 msg_type = item[0]
 
-                if msg_type == "LINK":
+                if msg_type == "CLIP_READY":
+                    hid, rid, cp = item[1]
+                    if self.hist_tree.exists(hid):
+                        vs = list(self.hist_tree.item(hid, "values"))
+                        if len(vs) >= 9: vs[8] = f"▶ {Path(cp).name}" if (cp and Path(cp).exists()) else ""; self.hist_tree.item(hid, values=vs)
+                    if cp and Path(cp).exists():
+                        self.history_clips[hid] = cp; self.call_store.update_clip(rid, cp)
+                        if now - self._last_prune > 600.0:
+                            self._last_prune = now; threading.Thread(target=self.prune_audio_storage, daemon=True).start()
+                elif msg_type == "LINK":
                     badge_txt, badge_col = item[1][0], item[1][1]
                     self.link_label.config(text=f"[{badge_txt}]", fg=badge_col)
                 elif msg_type == "STATUS":
@@ -2484,14 +2428,14 @@ class VirtualScanner(tk.Tk):
 
         if self.rtsp_engine and (self.record_enabled or self.live_listen_enabled):
             if self._rtsp_status_text in ("RECONNECTING", "STREAM BUSY", "CONNECTING"):
-                self.vu_label.config(text=f"AUD: {self._rtsp_status_text}", fg="#FFA500")
+                vu_st = (f"AUD: {self._rtsp_status_text}", "#FFA500")
             else:
                 vu = self.rtsp_engine.current_vu_level if (now - self.rtsp_engine.last_vu_time < 0.35) else 0
-                vu_txt = f"VU: {'▰' * vu}{'▱' * (5 - vu)}"
-                vu_col = ["#555555", "#39FF14", "#39FF14", "#FFFF00", "#FFA500", "#FF0000"][vu]
-                self.vu_label.config(text=vu_txt, fg=vu_col)
+                vu_st = (f"VU: {'▰' * vu}{'▱' * (5 - vu)}", ["#555555", "#39FF14", "#39FF14", "#FFFF00", "#FFA500", "#FF0000"][vu])
         else:
-            self.vu_label.config(text="VU: ▱▱▱▱▱", fg="#555555")
+            vu_st = ("VU: ▱▱▱▱▱", "#555555")
+        if vu_st != self._last_vu:
+            self._last_vu = vu_st; self.vu_label.config(text=vu_st[0], fg=vu_st[1])
 
         if self.web_enabled and (now - self._last_web_sync >= 0.4):
             self._last_web_sync = now; self._refresh_web_snapshot()
@@ -2567,12 +2511,10 @@ class VirtualScanner(tk.Tk):
                 display_lines.append(display_txt.ljust(26, " ")[:26])
 
             for i in range(6):
-                if i < len(display_lines):
-                    self.lcd_canvas.itemconfig(self.lcd_texts[i], text="  " + display_lines[i])
-                    self.last_lcd_snapshot[i] = display_lines[i]
-                else:
-                    self.lcd_canvas.itemconfig(self.lcd_texts[i], text="")
-                    self.last_lcd_snapshot[i] = ""
+                val = display_lines[i] if i < len(display_lines) else ""
+                if val != self.last_lcd_snapshot[i]:
+                    self.lcd_canvas.itemconfig(self.lcd_texts[i], text=("  " + val) if val else "")
+                    self.last_lcd_snapshot[i] = val
 
             for t_line in raw_lines:
                 u_match = UID_REGEX.search(t_line)
