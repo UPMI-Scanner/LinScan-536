@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# LinScan-536: Automated Quality Check & Git Build Verification Script
+# LinScan-536: Automated Quality Check, Unit Tests & Build Verification Script
 # ==============================================================================
 
 set -euo pipefail
@@ -21,7 +21,7 @@ cd "$PROJECT_DIR"
 echo -e "${GREEN}✓ Working directory:${NC} $PROJECT_DIR"
 
 # 2. Check essential system dependencies
-echo -e "\n${YELLOW}[1/5] Checking system dependencies...${NC}"
+echo -e "\n${YELLOW}[1/6] Checking system dependencies...${NC}"
 for cmd in python3 ffmpeg git; do
     if command -v "$cmd" >/dev/null 2>&1; then
         echo -e "  ${GREEN}✓${NC} $cmd is installed."
@@ -32,7 +32,7 @@ for cmd in python3 ffmpeg git; do
 done
 
 # 3. Check Python library dependencies
-echo -e "\n${YELLOW}[2/5] Checking Python packages...${NC}"
+echo -e "\n${YELLOW}[2/6] Checking Python packages...${NC}"
 python3 -c "import tkinter, serial" 2>/dev/null && {
     echo -e "  ${GREEN}✓${NC} tkinter and pyserial are available."
 } || {
@@ -41,31 +41,36 @@ python3 -c "import tkinter, serial" 2>/dev/null && {
 }
 
 # 4. Clean Python bytecode and temporary caches
-echo -e "\n${YELLOW}[3/5] Cleaning bytecode caches...${NC}"
+echo -e "\n${YELLOW}[3/6] Cleaning bytecode caches...${NC}"
 find . -type d -name "__pycache__" -exec rm -rf {} + 2>/dev/null || true
 find . -type f -name "*.pyc" -delete 2>/dev/null || true
 echo -e "  ${GREEN}✓${NC} Cached bytecode removed."
 
 # 5. Validate Python syntax
-echo -e "\n${YELLOW}[4/5] Running Python bytecode compilation check...${NC}"
+echo -e "\n${YELLOW}[4/6] Running Python bytecode compilation check...${NC}"
 python3 -m py_compile linscan_536.py linscan_pro.py
-echo -e "  ${GREEN}✓ linscan_536.py compiled with zero syntax errors.${NC}"
+echo -e "  ${GREEN}✓ linscan_536.py and linscan_pro.py compiled with zero syntax errors.${NC}"
 
-# 6. Apply executable permissions
-echo -e "\n${YELLOW}[5/5] Enforcing file permissions...${NC}"
-chmod +x linscan_536.py rebuild.sh
+# 6. Run automated unit tests
+echo -e "\n${YELLOW}[5/6] Running unit test suite...${NC}"
+if [ -d "tests" ]; then
+    python3 -m unittest discover -s tests -v
+    echo -e "  ${GREEN}✓ All unit tests passed.${NC}"
+else
+    echo -e "  ${YELLOW}! No tests/ directory found.${NC}"
+fi
+
+# 7. Apply executable permissions
+echo -e "\n${YELLOW}[6/6] Enforcing file permissions...${NC}"
+chmod +x linscan_536.py install.sh rebuild.sh
 echo -e "  ${GREEN}✓${NC} Execution flags set."
 
-# 7. Git repository status summary
+# 8. Git repository status summary
 echo -e "\n${CYAN}====================================================${NC}"
 echo -e "${CYAN}  Git Status Summary                                ${NC}"
 echo -e "${CYAN}====================================================${NC}"
 if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
     git status -s
-    echo -e "\n${GREEN}Ready to commit. Suggested command:${NC}"
-    echo -e "  git add ."
-    echo -e "  git commit -m \"Fix activity logging, UID tracking, and display state machine\""
-    echo -e "  git push origin main"
 else
     echo -e "${YELLOW}Notice: Current folder is not initialized as a git repository.${NC}"
 fi

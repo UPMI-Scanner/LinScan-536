@@ -21,9 +21,11 @@ import json
 import linscan_pro
 import logging
 from logging.handlers import RotatingFileHandler
+import math
 from pathlib import Path
 import queue
 import re
+import select
 import shutil
 import socket
 import subprocess
@@ -45,10 +47,10 @@ RTSP_KEEPALIVE_DEFAULT_SEC = 15.0
 RTSP_STALL_TIMEOUT_SEC = 10.0
 UDP_NO_REPLY_TIMEOUT_SEC = 8.0
 USB_NO_REPLY_TIMEOUT_SEC = 12.0
-MAX_UID_ROWS = 2000
 PRE_ROLL_MAX_BYTES = 4000  # ~0.5 sec of 8kHz 8-bit mu-law audio
 MAX_LOG_ROWS = 1000
 MAX_HISTORY_ROWS = 2500
+MAX_UID_ROWS = 2000
 
 UID_REGEX = re.compile(r"UID\s*[:\s]\s*([A-Za-z0-9_\-\. ]+)", re.IGNORECASE)
 TGID_REGEX = re.compile(r"TGID\s*[:\s]\s*([A-Za-z0-9_\-\. ]+)", re.IGNORECASE)
@@ -61,6 +63,14 @@ SERVER_PORT_REGEX = re.compile(r"server_port=\s*([0-9]+)", re.IGNORECASE)
 CONTENT_LENGTH_REGEX = re.compile(r"Content-Length:\s*(\d+)", re.IGNORECASE)
 SDP_CONTROL_REGEX = re.compile(r"^a=control:(.+)$", re.IGNORECASE | re.MULTILINE)
 SAFE_FILENAME_REGEX = re.compile(r"[^A-Za-z0-9_\-]+")
+PROTO_FRAME_REGEX = re.compile(rb"(?:STS,|GSI,|VOL,|SQL,|CLC,|MDL,)")
+KNOWN_REPLY_PREFIXES = (b"STS,", b"GSI,", b"VOL,", b"SQL,", b"CLC,", b"MDL,", b"DTM,", b"KEY,", b"ERR")
+
+AGENCY_LAW_REGEX = re.compile(r"\b(?:POLICE|LAW|SHERIFF|STATE\s+POLICE|POST\s*81|MSP|PD|TROOP)\b")
+AGENCY_FIRE_REGEX = re.compile(r"\b(?:FIRE|FD)\b")
+AGENCY_EMS_REGEX = re.compile(r"\b(?:EMS|AMBULANCE|HOSPITAL|MEDICAL|FIRST\s+RESPONDERS|MED|MEDIC)\b")
+AGENCY_WORKS_REGEX = re.compile(r"\b(?:ROAD|PUBLIC\s+WORKS|DPW|COMMISSION|TRANSIT)\b")
+AGENCY_DNR_REGEX = re.compile(r"\b(?:NATURAL\s+RES|PARK|DNR|FOREST|FISH\s+AND\s+WILDLIFE)\b")
 
 CONFIG_DIR = Path.home() / ".config" / "linscan"
 CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -363,6 +373,40 @@ def sanitize_filename_token(text: str, fallback: str = "UNK") -> str:
     return cleaned[:28] if cleaned else fallback
 
 
+def unique_filepath(path: Path) -> Path:
+    """Return a collision-free Path by appending _1, _2, ... if needed."""
+    if not path.exists():
+        return path
+    stem, suffix, parent = path.stem, path.suffix, path.parent
+    for idx in range(1, 1000):
+        candidate = parent / f"{stem}_{idx}{suffix}"
+        if not candidate.exists():
+            return candidate
+    return parent / f"{stem}_{time.time_ns()}{suffix}"
+
+
+def _safe_close_serial(ser: serial.Serial | None):
+    """Cancel pending TX and flush kernel buffers before closing CDC-ACM serial ports."""
+    if not ser:
+        return
+    try:
+        ser.cancel_write()
+    except Exception:
+        pass
+    try:
+        ser.reset_output_buffer()
+    except Exception:
+        pass
+    try:
+        ser.reset_input_buffer()
+    except Exception:
+        pass
+    try:
+        ser.close()
+    except Exception:
+        pass
+
+
 def is_status_line(text: str) -> bool:
     """Identify and filter out scanner status banners, modes, and metadata."""
     clean_upper = text.upper().strip()
@@ -405,15 +449,15 @@ def compute_mulaw_vu(mulaw_bytes: bytes) -> int:
 def classify_agency_tag(dept: str, chan: str) -> str:
     """Return Treeview color tag for public safety / utility categories."""
     combo_text = f"{dept} {chan}".upper()
-    if any(x in combo_text for x in ("POLICE", "LAW", "SHERIFF", "STATE POLICE", "POST 81", "MSP", "PD", "TROOP")):
+    if AGENCY_LAW_REGEX.search(combo_text):
         return "law"
-    if "FIRE" in combo_text or "FD" in combo_text.split():
+    if AGENCY_FIRE_REGEX.search(combo_text):
         return "fire"
-    if any(x in combo_text for x in ("EMS", "AMBULANCE", "HOSPITAL", "MEDICAL", "FIRST RESPONDERS", "MED")):
+    if AGENCY_EMS_REGEX.search(combo_text):
         return "ems"
-    if any(x in combo_text for x in ("ROAD", "PUBLIC WORKS", "DPW", "COMMISSION", "TRANSIT")):
+    if AGENCY_WORKS_REGEX.search(combo_text):
         return "works"
-    if any(x in combo_text for x in ("NATURAL RES", "PARK", "DNR", "FOREST", "FISH AND WILDLIFE")):
+    if AGENCY_DNR_REGEX.search(combo_text):
         return "dnr"
     return "default"
 
@@ -503,6 +547,32 @@ class SerialManager(threading.Thread):
         self.udp_reconnect_after = 30.0
         self.udp_verified = False
         self.last_serial_rx = 0.0
+        self._log_throttle: dict[str, tuple[float, int]] = {}
+
+    def _log_rate_limited(self, level: int, key: str, msg: str, *args, interval: float = 300.0):
+        """Log first occurrence immediately and suppress identical spam for `interval` seconds."""
+        now = time.monotonic()
+        last_ts, suppressed = self._log_throttle.get(key, (0.0, 0))
+        if last_ts == 0.0 or (now - last_ts) >= interval:
+            suffix = f" (repeated {suppressed}x)" if suppressed else ""
+            logging.log(level, msg + suffix, *args)
+            self._log_throttle[key] = (now, 0)
+        else:
+            self._log_throttle[key] = (last_ts, suppressed + 1)
+
+    def _clear_log_throttle(self, prefix: str = ""):
+        if not prefix:
+            self._log_throttle.clear()
+        else:
+            for k in [key for key in self._log_throttle if key.startswith(prefix)]:
+                self._log_throttle.pop(k, None)
+
+    def _flush_cmd_queue(self):
+        while True:
+            try:
+                self.cmd_queue.get_nowait()
+            except queue.Empty:
+                break
 
     def configure_transport(self, scanner_ip: str, prefer_udp: bool, udp_port: int = UDP_SCANNER_PORT):
         """Thread-safely switch between USB Serial and Wi-Fi UDP transport."""
@@ -510,6 +580,8 @@ class SerialManager(threading.Thread):
             self.scanner_ip = scanner_ip.strip()
             self.prefer_udp = bool(prefer_udp)
             self.udp_port = udp_port
+        self._flush_cmd_queue()
+        self._clear_log_throttle()
         self._reconnect_event.set()
 
     def send_cmd(self, cmd: bytes):
@@ -517,12 +589,18 @@ class SerialManager(threading.Thread):
         self.cmd_queue.put(cmd)
 
     def _put_q(self, item):
-        try: self.data_queue.put_nowait(item)
+        """Non-blocking bounded enqueue: drop oldest item if GUI queue ever fills."""
+        try:
+            self.data_queue.put_nowait(item)
         except queue.Full:
-            try: self.data_queue.get_nowait()
-            except queue.Empty: pass
-            try: self.data_queue.put_nowait(item)
-            except queue.Full: pass
+            try:
+                self.data_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self.data_queue.put_nowait(item)
+            except queue.Full:
+                pass
 
     def _emit_link(self, badge_text: str, badge_color: str, status_text: str | None = None, status_color: str | None = None):
         self._put_q(("LINK", (badge_text, badge_color)))
@@ -545,26 +623,51 @@ class SerialManager(threading.Thread):
         """Pause before retrying, waking immediately on stop or mode switch."""
         self._reconnect_event.wait(timeout=seconds)
 
-    def _drain_buffer_lines(self, buf: bytes) -> tuple[list[str], bytes]:
+    def _drain_buffer_lines(self, buf: bytes, recover_frames: bool = False) -> tuple[list[str], bytes]:
         """Split complete CR-terminated scanner lines while keeping partial XML chunks."""
         if len(buf) > 16384:
             buf = buf[-4096:]
         lines: list[str] = []
         while b"\r" in buf:
             raw_line, buf = buf.split(b"\r", 1)
+            if recover_frames:
+                # Recover cleanly if a dropped UDP packet left a truncated fragment before a fresh frame.
+                if raw_line.startswith(b"GSI,") and b"</ScannerInfo>" not in raw_line:
+                    m = PROTO_FRAME_REGEX.search(raw_line, 4)
+                    if m:
+                        raw_line = raw_line[m.start():]
+                elif not raw_line.startswith(KNOWN_REPLY_PREFIXES):
+                    m = PROTO_FRAME_REGEX.search(raw_line)
+                    if m:
+                        raw_line = raw_line[m.start():]
             line = raw_line.decode("latin-1", errors="ignore").strip()
             if line:
                 lines.append(line)
         return lines, buf
 
+    def _wait_serial_readable(self, max_wait: float = 0.025):
+        """Sleep efficiently until serial data arrives or max_wait elapses."""
+        if self.ser and self.ser.is_open:
+            try:
+                if self.ser.in_waiting:
+                    return
+                fd = self.ser.fileno()
+                select.select([fd], [], [], max_wait)
+                return
+            except Exception:
+                pass
+        time.sleep(min(max_wait, 0.015))
+
     def run(self):
         poll_timer = 0.0
         poll_cycle = 0
+        retry_backoff = 1.5
         poll_map = {3: b"GSI\r", 9: b"GSI\r", 14: b"GSI\r", 5: b"VOL\r", 10: b"SQL\r", 0: b"CLC\r"}
 
         while not self.stop_event.is_set():
             if self._reconnect_event.is_set():
                 self._reconnect_event.clear()
+                retry_backoff = 1.5
                 self._close_transports()
 
             with self._transport_lock:
@@ -577,11 +680,11 @@ class SerialManager(threading.Thread):
                 if use_udp:
                     if not target_ip:
                         self._emit_link("WIFI: NO IP", "#FF0033", "SET WIFI IP FIRST", "#FF0033")
-                        self._wait_retry(1.5)
+                        self._wait_retry(2.0)
                         continue
                     try:
                         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                        sock.settimeout(0.05)
+                        sock.settimeout(0.03)
                         self.udp_sock = sock
                         self._active_ip = target_ip
                         self._active_udp_port = target_port
@@ -591,50 +694,69 @@ class SerialManager(threading.Thread):
                         self.udp_verified = False
                         self._write_raw(b"STS\r")
                         self._emit_link("WIFI: WAIT", "#FFFF00", f"WIFI WAIT ({target_ip})", "#FFFF00")
+                        retry_backoff = 1.5
                     except OSError as err:
-                        logging.warning("UDP transport init failed: %s", err)
+                        self._log_rate_limited(logging.WARNING, "udp_init", "UDP transport init failed: %s", err)
                         self.udp_sock = None
                         self._emit_link("WIFI: ERROR", "#FF0033", "WIFI INIT FAILED", "#FF0033")
-                        self._wait_retry(1.5)
+                        self._wait_retry(retry_backoff)
+                        retry_backoff = min(retry_backoff * 1.5, 10.0)
                         continue
                 else:
                     ports = find_uniden_ports()
                     if not ports:
                         self._emit_link("USB: NONE", "#FF0033", "NO USB DETECTED", "#FF0033")
-                        self._wait_retry(1.5)
+                        self._wait_retry(retry_backoff)
+                        retry_backoff = min(retry_backoff * 1.5, 5.0)
                         continue
 
                     last_err_msg = ""
                     for p in ports:
+                        candidate_ser: serial.Serial | None = None
                         try:
-                            self.ser = serial.Serial(p, BAUD_RATE, timeout=0.05, write_timeout=0.2)
+                            candidate_ser = serial.Serial(p, BAUD_RATE, timeout=0.05, write_timeout=0.3)
+                            # Probe TX path before announcing CONNECTED so hung CDC-ACM ports fail fast.
+                            candidate_ser.write(b"MDL\r")
+                            self.ser = candidate_ser
+                            candidate_ser = None
                             self.last_serial_rx = time.time()
                             self.serial_buffer = b""
+                            retry_backoff = 1.5
+                            self._clear_log_throttle("usb_")
                             port_name = Path(p).name
                             self._emit_link(f"USB: {port_name}", "#39FF14", f"CONNECTED ({port_name})", "#39FF14")
                             self._sync_clock()
                             break
                         except Exception as err:
-                            logging.warning("Serial connection attempt failed on %s: %s", p, err)
+                            _safe_close_serial(candidate_ser)
+                            _safe_close_serial(self.ser)
+                            self.ser = None
+                            self._log_rate_limited(
+                                logging.WARNING,
+                                f"usb_open_{p}_{type(err).__name__}",
+                                "Serial connection attempt failed on %s: %s",
+                                p,
+                                err,
+                            )
                             if isinstance(err, PermissionError) or "permission denied" in str(err).lower():
                                 last_err_msg = f"USB PERM DENIED ({Path(p).name})"
                             else:
                                 last_err_msg = f"USB BUSY/ERR ({Path(p).name})"
-                            self.ser = None
 
                     if not self.ser:
                         if last_err_msg:
                             self._emit_link("USB: ERROR", "#FF0033", last_err_msg, "#FF0033")
-                        self._wait_retry(1.5)
+                        self._wait_retry(retry_backoff)
+                        retry_backoff = min(retry_backoff * 1.5, 8.0)
                         continue
 
             while not self.cmd_queue.empty():
                 try:
                     cmd = self.cmd_queue.get_nowait()
                     self._write_raw(cmd)
-                    time.sleep(0.035)
+                    time.sleep(0.03)
                 except Exception as err:
-                    logging.error("Command write failed: %s", err)
+                    self._log_rate_limited(logging.ERROR, "cmd_write", "Command write failed: %s", err)
                     self._close_transports()
                     break
 
@@ -643,9 +765,9 @@ class SerialManager(threading.Thread):
 
             now = time.time()
 
-            # Pace polling cleanly: 140ms on USB, 180ms on healthy Wi-Fi, 1.0s backoff when Wi-Fi silent
+            # Pace polling cleanly: 140ms on USB, 200ms on healthy Wi-Fi, 1.5s backoff when Wi-Fi silent
             if self.udp_sock:
-                poll_interval = 1.0 if (self.udp_warned or not self.udp_verified) else 0.30
+                poll_interval = 1.5 if (self.udp_warned or not self.udp_verified) else 0.20
             else:
                 poll_interval = 0.14
 
@@ -659,72 +781,85 @@ class SerialManager(threading.Thread):
                         poll_cycle = (poll_cycle + 1) % 15
                         self._write_raw(poll_map.get(poll_cycle, b"STS\r"))
                 except Exception as err:
-                    logging.warning("Poll write error: %s", err)
+                    self._log_rate_limited(logging.WARNING, "poll_write", "Poll write error: %s", err)
                     self._close_transports()
                     continue
 
             if self.udp_sock:
                 try:
-                    while True:
-                        raw_pkt, _ = self.udp_sock.recvfrom(8192)
+                    for _ in range(16):
+                        raw_pkt, addr = self.udp_sock.recvfrom(8192)
+                        if addr[0] != self._active_ip:
+                            continue
                         self.last_udp_rx = time.time()
                         self.udp_rx_bytes += len(raw_pkt)
                         if self.udp_warned or not self.udp_verified:
                             self.udp_warned = False
                             self.udp_verified = True
+                            self._clear_log_throttle("udp_")
                             self._sync_clock()
                             self._emit_link(
                                 f"WIFI: {self._active_ip}", "#00FFFF",
                                 f"WIFI UDP ({self._active_ip})", "#00FFFF",
                             )
                         self.udp_buffer += raw_pkt
-                        lines, self.udp_buffer = self._drain_buffer_lines(self.udp_buffer)
+                        lines, self.udp_buffer = self._drain_buffer_lines(self.udp_buffer, recover_frames=True)
                         for line in lines:
                             self._put_q(("RAW", line))
+                        if not self.cmd_queue.empty():
+                            break
                 except socket.timeout:
                     silence = time.time() - self.last_udp_rx
                     if not self.udp_warned and silence > UDP_NO_REPLY_TIMEOUT_SEC:
                         self.udp_warned = True
                         self._emit_link(
-                            f"WIFI: NO REPLY", "#FFA500",
+                            "WIFI: NO REPLY", "#FFA500",
                             f"WIFI NO REPLY ({self._active_ip})", "#FFA500",
                         )
                     elif silence > self.udp_reconnect_after:
                         # Recreate UDP socket in case local network interface changed
-                        logging.info("Wi-Fi UDP silent for %.0fs; recycling socket", silence)
+                        self._log_rate_limited(
+                            logging.INFO,
+                            "udp_silent_recycle",
+                            "Wi-Fi UDP silent for %.0fs; recycling socket",
+                            silence,
+                        )
                         self._close_transports(emit_disconnected=False)
                         self._emit_link("WIFI: RETRYING", "#FFA500", f"WIFI NO REPLY ({self._active_ip})", "#FFA500")
                         self._wait_retry(1.0)
                         continue
                 except OSError as err:
-                    logging.warning("UDP read error: %s", err)
+                    self._log_rate_limited(logging.WARNING, "udp_read", "UDP read error: %s", err)
                     self._close_transports()
             elif self.ser and self.ser.is_open:
                 try:
-                    if self.ser.in_waiting:
-                        chunk = self.ser.read(self.ser.in_waiting)
-                        if chunk: self.last_serial_rx = time.time()
+                    if self.cmd_queue.empty():
+                        self._wait_serial_readable(0.025)
+                    waiting = self.ser.in_waiting
+                    if waiting:
+                        chunk = self.ser.read(waiting)
+                        if chunk:
+                            self.last_serial_rx = time.time()
                         self.serial_buffer += chunk
                         lines, self.serial_buffer = self._drain_buffer_lines(self.serial_buffer)
                         for line in lines:
                             self._put_q(("RAW", line))
-                    elif self.last_serial_rx and (time.time() - self.last_serial_rx > USB_NO_REPLY_TIMEOUT_SEC):
-                        logging.warning("USB serial silent >%.0fs; reconnecting", USB_NO_REPLY_TIMEOUT_SEC)
-                        self._close_transports(); self._wait_retry(1.0); continue
+                    elif self.last_serial_rx and (time.time() - self.last_serial_rx) > USB_NO_REPLY_TIMEOUT_SEC:
+                        self._log_rate_limited(
+                            logging.WARNING,
+                            "usb_watchdog",
+                            "USB serial silent for %.0fs; recycling port",
+                            time.time() - self.last_serial_rx,
+                        )
+                        self._close_transports()
                 except Exception as err:
-                    logging.warning("Serial read error: %s", err)
+                    self._log_rate_limited(logging.WARNING, "usb_read", "Serial read error: %s", err)
                     self._close_transports()
-
-            time.sleep(0.012)
 
         self._close_transports()
 
     def _close_transports(self, emit_disconnected: bool = True):
-        if self.ser:
-            try:
-                self.ser.close()
-            except Exception:
-                pass
+        _safe_close_serial(self.ser)
         self.ser = None
         if self.udp_sock:
             try:
@@ -734,6 +869,7 @@ class SerialManager(threading.Thread):
         self.udp_sock = None
         self.serial_buffer = b""
         self.udp_buffer = b""
+        self._flush_cmd_queue()
         if emit_disconnected:
             self._emit_link("LINK: OFF", "#FF0033", "DISCONNECTED", "#FF0033")
 
@@ -741,11 +877,11 @@ class SerialManager(threading.Thread):
         self.stop_event.set()
         self._reconnect_event.set()
         if self.is_alive():
-            self.join(timeout=1.5)
+            self.join(timeout=2.0)
 
 
 class USBRecordingEngine(threading.Thread):
-    """Captures and filters audio via local ALSA/PulseAudio inputs."""
+    """Captures and filters audio via local PulseAudio/PipeWire or ALSA inputs."""
 
     def __init__(self, mp3_path: Path):
         super().__init__(daemon=True)
@@ -754,50 +890,72 @@ class USBRecordingEngine(threading.Thread):
         self.ffmpeg_proc: subprocess.Popen | None = None
         self.start_time = datetime.datetime.now()
 
-    def run(self):
+    def active_paths(self) -> set[Path]:
+        return {self.mp3_path} if self.is_alive() else set()
+
+    def _build_cmd(self, backend: str) -> list[str]:
         vox_filter = (
             "silenceremove=start_periods=1:start_duration=0:start_threshold=-45dB:"
             "stop_periods=-1:stop_duration=2:stop_threshold=-45dB"
         )
         norm_filter = "dynaudnorm=f=150:g=15"
-
-        ffmpeg_cmd = [
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", "-stats", "-y",
-            "-f", "pulse", "-i", "default",
+        return [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", "-y",
+            "-f", backend, "-i", "default",
             "-af", f"aresample=async=1,{vox_filter},{norm_filter}",
-            "-c:a", "libmp3lame", "-b:a", "64k", str(self.mp3_path)
+            "-c:a", "libmp3lame", "-b:a", "64k", str(self.mp3_path),
         ]
 
+    def run(self):
         try:
-            self.ffmpeg_proc = subprocess.Popen(
-                ffmpeg_cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
-            )
-            self._monitor_recording()
-        except OSError as err:
-            logging.error("Failed to start USB recording process: %s", err)
+            for idx, backend in enumerate(("pulse", "alsa")):
+                if self.stop_event.is_set():
+                    break
+                started_at = time.monotonic()
+                try:
+                    self.ffmpeg_proc = subprocess.Popen(
+                        self._build_cmd(backend),
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.PIPE,
+                    )
+                except OSError as err:
+                    logging.error("Failed to start USB recording process (%s): %s", backend, err)
+                    continue
+
+                err_tail = self._monitor_recording()
+                rc = self.ffmpeg_proc.wait(timeout=2.0) if self.ffmpeg_proc else 0
+                ran_sec = time.monotonic() - started_at
+                if self.stop_event.is_set() or rc == 0 or ran_sec > 3.0:
+                    if rc != 0 and not self.stop_event.is_set() and err_tail:
+                        logging.warning("USB recording (%s) exited with code %s: %s", backend, rc, err_tail)
+                    break
+                logging.warning("USB recording (%s) failed immediately (%s); %s",
+                                backend, err_tail or f"exit {rc}",
+                                "trying ALSA fallback" if idx == 0 else "giving up")
+        except Exception as err:
+            logging.error("USB recording error: %s", err)
         finally:
             self.cleanup()
 
-    def _monitor_recording(self):
+    def _monitor_recording(self) -> str:
         if not self.ffmpeg_proc or not self.ffmpeg_proc.stderr:
-            return
-        buf = ""
+            return ""
+        tail: deque[str] = deque(maxlen=6)
         try:
-            while not self.stop_event.is_set():
-                chunk = self.ffmpeg_proc.stderr.read(64)
-                if not chunk:
+            for raw in self.ffmpeg_proc.stderr:
+                line = raw.decode("utf-8", errors="ignore").strip()
+                if line:
+                    tail.append(line)
+                if self.stop_event.is_set():
                     break
-                buf += chunk.decode("utf-8", errors="ignore")
-                while "\r" in buf or "\n" in buf:
-                    parts = re.split(r"[\r\n]", buf, maxsplit=1)
-                    buf = parts[1] if len(parts) > 1 else ""
         except OSError:
             pass
+        return " | ".join(tail)
 
     def stop_async(self):
         """Non-blocking stop so the Tkinter main thread never stalls."""
         self.stop_event.set()
-        if self.ffmpeg_proc:
+        if self.ffmpeg_proc and self.ffmpeg_proc.poll() is None:
             try:
                 self.ffmpeg_proc.terminate()
             except Exception:
@@ -811,10 +969,10 @@ class USBRecordingEngine(threading.Thread):
     def cleanup(self):
         if self.ffmpeg_proc:
             try:
-                self.ffmpeg_proc.wait(timeout=2)
+                self.ffmpeg_proc.wait(timeout=2.0)
             except Exception:
                 try:
-                    self.ffmpeg_proc.kill(); self.ffmpeg_proc.wait(timeout=1.0)
+                    self.ffmpeg_proc.kill()
                 except Exception:
                     pass
             self.ffmpeg_proc = None
@@ -828,9 +986,7 @@ class USBRecordingEngine(threading.Thread):
                         f"Session_USB_{self.start_time.strftime('%Y-%m-%d_%I-%M-%S%p')}"
                         f"_to_{datetime.datetime.now().strftime('%I-%M-%S%p')}.mp3"
                     )
-                    new_path = self.mp3_path.parent / new_name
-                    if new_path.exists():
-                        new_path.unlink()
+                    new_path = unique_filepath(self.mp3_path.parent / new_name)
                     self.mp3_path.rename(new_path)
             except OSError as err:
                 logging.warning("Error cleaning up USB recording file: %s", err)
@@ -843,9 +999,10 @@ class RTSPAudioEngine(threading.Thread):
       - Full RTSP 1.0 response framing & status validation
       - Even/odd RTP/RTCP UDP port pair (UFW-friendly default 50538-50539)
       - Proper Session-authenticated OPTIONS keep-alive & TEARDOWN
-      - Automatic stall detection & exponential-backoff reconnect
-      - 0.5s rolling pre-roll audio buffer so per-call clips don't clip first syllables
-      - Live speaker monitoring (ffplay) toggleable independently of MP3 recording
+      - Automatic stall detection & exponential-backoff reconnect with log throttling
+      - 0.5s rolling pre-roll audio buffer (cleared between calls to prevent bleed)
+      - Non-blocking process finalization so the Tkinter GUI thread never stalls
+      - Live speaker monitoring (ffplay) with automatic self-healing restart
     """
 
     def __init__(
@@ -876,10 +1033,12 @@ class RTSPAudioEngine(threading.Thread):
         self.cseq = 1
 
         self.proc_lock = threading.Lock()
-        self.ffmpeg_proc: subprocess.Popen | None = None
-        self.monitor_proc: subprocess.Popen | None = None
-        self.clip_proc: subprocess.Popen | None = None
+        self.ffmpeg_proc: linscan_pro.AsyncPipeSink | None = None
+        self.monitor_proc: linscan_pro.AsyncPipeSink | None = None
+        self.clip_proc: linscan_pro.AsyncPipeSink | None = None
         self.clip_path: Path | None = None
+        self._last_ffmpeg_restart = 0.0
+        self._last_monitor_restart = 0.0
 
         # 0.5s rolling pre-roll buffer (8000 bytes/sec * 0.5s = 4000 bytes)
         self.pre_roll: deque[bytes] = deque()
@@ -890,6 +1049,19 @@ class RTSPAudioEngine(threading.Thread):
         self.rtp_rx_bytes = 0
         self.audio_state = "CONNECTING"
         self.start_time = datetime.datetime.now()
+        self._last_err_key = ""
+        self._last_err_ts = 0.0
+        self._err_suppressed = 0
+
+    def active_paths(self) -> set[Path]:
+        """Return files currently being written so retention pruning never unlinks them."""
+        with self.proc_lock:
+            paths: set[Path] = set()
+            if self.mp3_path:
+                paths.add(self.mp3_path)
+            if self.clip_path:
+                paths.add(self.clip_path)
+            return paths
 
     def _notify_status(self, state: str):
         self.audio_state = state
@@ -900,103 +1072,224 @@ class RTSPAudioEngine(threading.Thread):
                 pass
 
     def _spawn_session_encoder_unlocked(self):
-        if not self.mp3_path or not shutil.which("ffmpeg"): return
-        af = "volume=3.0,silenceremove=start_periods=1:start_duration=0.05:start_threshold=-42dB:stop_periods=-1:stop_duration=1.0:stop_threshold=-42dB,dynaudnorm=f=150:g=15"
-        cmd = ["ffmpeg","-nostdin","-hide_banner","-loglevel","warning","-y","-f","mulaw","-ar","8000","-ac","1","-i","pipe:0","-af",af,"-c:a","libmp3lame","-b:a","64k",str(self.mp3_path)]
-        try: self.ffmpeg_proc = linscan_pro.AsyncPipeSink(cmd)
-        except OSError as err: logging.error("RTSP FFmpeg failed: %s", err); self.ffmpeg_proc = None
+        if not self.mp3_path or not shutil.which("ffmpeg"):
+            return
+        audio_filter = (
+            "volume=3.0,"
+            "silenceremove=start_periods=1:start_duration=0.05:start_threshold=-42dB:"
+            "stop_periods=-1:stop_duration=1.0:stop_threshold=-42dB,"
+            "dynaudnorm=f=150:g=15"
+        )
+        ffmpeg_cmd = [
+            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "warning", "-y",
+            "-f", "mulaw", "-ar", "8000", "-ac", "1", "-i", "pipe:0",
+            "-af", audio_filter, "-c:a", "libmp3lame", "-b:a", "64k", str(self.mp3_path)
+        ]
+        try:
+            self.ffmpeg_proc = linscan_pro.AsyncPipeSink(ffmpeg_cmd)
+        except OSError as err:
+            logging.error("Failed to start RTSP FFmpeg encoder: %s", err)
+            self.ffmpeg_proc = None
 
     def _spawn_monitor_unlocked(self):
-        if not self.live_monitor or not shutil.which("ffplay"): return
-        if self.monitor_proc and self.monitor_proc.alive: return
-        cmd = ["ffplay","-nodisp","-autoexit","-loglevel","quiet","-fflags","nobuffer","-flags","low_delay","-f","mulaw","-ar","8000","-ac","1","-i","pipe:0"]
-        try: self.monitor_proc = linscan_pro.AsyncPipeSink(cmd, max_chunks=40)
-        except OSError as err: logging.warning("ffplay failed: %s", err); self.monitor_proc = None
+        if not self.live_monitor or not shutil.which("ffplay"):
+            return
+        if self.monitor_proc and self.monitor_proc.alive:
+            return
+        mon_cmd = [
+            "ffplay", "-nodisp", "-autoexit", "-loglevel", "quiet",
+            "-fflags", "nobuffer", "-flags", "low_delay",
+            "-f", "mulaw", "-ar", "8000", "-ac", "1", "-i", "pipe:0"
+        ]
+        try:
+            self.monitor_proc = linscan_pro.AsyncPipeSink(mon_cmd, max_chunks=40)
+        except OSError as err:
+            logging.warning("Failed to start ffplay live monitor: %s", err)
+            self.monitor_proc = None
 
-    def _close_proc(self, proc, wait: bool = False):
-        if proc: proc.close(wait=wait)
+    @staticmethod
+    def _close_proc(proc: linscan_pro.AsyncPipeSink | None, wait: bool = True):
+        if proc:
+            proc.close(wait=wait)
+
+    def _close_proc_async(self, proc: linscan_pro.AsyncPipeSink | None):
+        if proc:
+            proc.close(wait=False)
 
     def set_live_monitor(self, enabled: bool):
-        old = None
+        """Toggle live speaker playback without blocking the GUI or interrupting RTSP."""
+        proc_to_close: linscan_pro.AsyncPipeSink | None = None
         with self.proc_lock:
             self.live_monitor = enabled
-            if enabled: self._spawn_monitor_unlocked()
-            else: old, self.monitor_proc = self.monitor_proc, None
-        if old: old.close(wait=False)
+            if enabled:
+                self._spawn_monitor_unlocked()
+            else:
+                proc_to_close = self.monitor_proc
+                self.monitor_proc = None
+        self._close_proc_async(proc_to_close)
 
     def start_session_recording(self, mp3_path: Path):
+        """Attach session MP3 recording to an already-running RTSP stream."""
         with self.proc_lock:
-            if self.ffmpeg_proc and self.ffmpeg_proc.alive: return
-            self.mp3_path, self.start_time = mp3_path, datetime.datetime.now()
+            if self.ffmpeg_proc and self.ffmpeg_proc.alive:
+                return
+            self.mp3_path = mp3_path
+            self.start_time = datetime.datetime.now()
             self._spawn_session_encoder_unlocked()
 
     def stop_session_recording(self):
+        """Detach and finalize session MP3 recording asynchronously."""
         with self.proc_lock:
-            proc, self.ffmpeg_proc = self.ffmpeg_proc, None
-            path_f, self.mp3_path = self.mp3_path, None
-        def _fin():
-            if proc: proc.close(wait=True)
-            self._finalize_session_file(path_f)
-        threading.Thread(target=_fin, daemon=True).start()
+            proc = self.ffmpeg_proc
+            self.ffmpeg_proc = None
+            path_to_finalize = self.mp3_path
+            self.mp3_path = None
+            started = self.start_time
+
+        def _finish():
+            self._close_proc(proc, wait=True)
+            self._finalize_session_file(path_to_finalize, started)
+
+        threading.Thread(target=_finish, daemon=True).start()
 
     def start_call_clip(self, clip_path: Path):
-        old = None
+        """Start capturing an individual per-transmission MP3 clip with pre-roll buffer."""
+        old_proc: linscan_pro.AsyncPipeSink | None = None
+        old_path: Path | None = None
         with self.proc_lock:
-            old, self.clip_proc, self.clip_path = self.clip_proc, None, None
+            old_proc, old_path = self.clip_proc, self.clip_path
+            self.clip_proc = None
+            self.clip_path = None
             if shutil.which("ffmpeg"):
-                cmd = ["ffmpeg","-nostdin","-hide_banner","-loglevel","error","-y","-f","mulaw","-ar","8000","-ac","1","-i","pipe:0","-af","volume=3.0,dynaudnorm=f=150:g=15","-c:a","libmp3lame","-b:a","64k",str(clip_path)]
+                self.clip_path = clip_path
+                cmd = [
+                    "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "mulaw", "-ar", "8000", "-ac", "1", "-i", "pipe:0",
+                    "-af", "volume=3.0,dynaudnorm=f=150:g=15",
+                    "-c:a", "libmp3lame", "-b:a", "64k", str(clip_path)
+                ]
                 try:
-                    self.clip_path = clip_path; self.clip_proc = linscan_pro.AsyncPipeSink(cmd)
-                    if self.pre_roll: self.clip_proc.push(b"".join(self.pre_roll))
-                except OSError as err: logging.warning("Clip start failed: %s", err); self.clip_proc = None
-        if old: old.close(wait=False)
+                    self.clip_proc = linscan_pro.AsyncPipeSink(cmd)
+                    if self.pre_roll:
+                        self.clip_proc.push(b"".join(self.pre_roll))
+                except OSError as err:
+                    logging.warning("Failed to start per-call clip encoder: %s", err)
+                    self.clip_proc = None
+                    self.clip_path = None
+
+        if old_proc or old_path:
+            threading.Thread(
+                target=self._finalize_clip_worker,
+                args=(old_proc, old_path, None, True, None),
+                daemon=True,
+            ).start()
+
+    @classmethod
+    def _finalize_clip_worker(
+        cls,
+        proc: linscan_pro.AsyncPipeSink | None,
+        saved_path: Path | None,
+        target_path: Path | None,
+        discard: bool,
+        on_done,
+    ) -> Path | None:
+        cls._close_proc(proc, wait=True)
+        final_path: Path | None = None
+        if saved_path and saved_path.exists():
+            try:
+                if discard or saved_path.stat().st_size < 2048:
+                    saved_path.unlink()
+                else:
+                    if target_path is not None:
+                        dest = unique_filepath(target_path)
+                        saved_path.rename(dest)
+                        final_path = dest
+                    else:
+                        final_path = saved_path
+            except OSError:
+                final_path = None
+        if on_done:
+            try:
+                on_done(final_path)
+            except Exception as err:
+                logging.debug("Clip finalization callback error: %s", err)
+        return final_path
+
+    def finalize_call_clip_async(self, target_path: Path | None = None, discard: bool = False, on_done=None):
+        """Detach active call clip immediately and flush/rename it off the UI thread."""
+        with self.proc_lock:
+            proc = self.clip_proc
+            saved_path = self.clip_path
+            self.clip_proc = None
+            self.clip_path = None
+            # Clear pre-roll so the tail of this call does not bleed into a back-to-back call.
+            self.pre_roll.clear()
+            self.pre_roll_bytes = 0
+        if not proc and not saved_path:
+            if on_done:
+                on_done(None)
+            return
+        threading.Thread(
+            target=self._finalize_clip_worker,
+            args=(proc, saved_path, target_path, discard, on_done),
+            daemon=True,
+        ).start()
 
     def finalize_call_clip(self) -> Path | None:
-        with self.proc_lock: proc, path = self.clip_proc, self.clip_path; self.clip_proc = self.clip_path = None
-        if proc: proc.close(wait=True)
-        if path and path.exists():
-            try:
-                if path.stat().st_size < 2048: path.unlink(); return None
-                return path
-            except OSError: return None
-        return None
-
-    def finalize_call_clip_async(self, final_name: str, skip_del: bool, on_done):
-        with self.proc_lock: proc, path = self.clip_proc, self.clip_path; self.clip_proc = self.clip_path = None
-        if not proc and not path: return
-        def _fin():
-            if proc: proc.close(wait=True)
-            saved = None
-            if path and path.exists():
-                try:
-                    if skip_del or path.stat().st_size < 2048: path.unlink()
-                    else:
-                        dst = path.parent / final_name if final_name else path
-                        if dst != path: path.rename(dst)
-                        saved = dst
-                except OSError: pass
-            if on_done: on_done(saved)
-        threading.Thread(target=_fin, daemon=True).start()
+        """Synchronously close active call clip (used during worker shutdown)."""
+        with self.proc_lock:
+            proc = self.clip_proc
+            saved_path = self.clip_path
+            self.clip_proc = None
+            self.clip_path = None
+            self.pre_roll.clear()
+            self.pre_roll_bytes = 0
+        return self._finalize_clip_worker(proc, saved_path, None, False, None)
 
     def _append_pre_roll(self, chunk: bytes):
-        self.pre_roll.append(chunk); self.pre_roll_bytes += len(chunk)
+        self.pre_roll.append(chunk)
+        self.pre_roll_bytes += len(chunk)
         while self.pre_roll_bytes > PRE_ROLL_MAX_BYTES and len(self.pre_roll) > 1:
-            self.pre_roll_bytes -= len(self.pre_roll.popleft())
+            dropped = self.pre_roll.popleft()
+            self.pre_roll_bytes -= len(dropped)
 
     def _feed_audio_chunk(self, audio_chunk: bytes):
         self.current_vu_level = compute_mulaw_vu(audio_chunk)
-        self.last_vu_time = time.time(); self.rtp_rx_bytes += len(audio_chunk)
-        dead = []
+        now = time.time()
+        self.last_vu_time = now
+        self.rtp_rx_bytes += len(audio_chunk)
+
+        dead_procs: list[linscan_pro.AsyncPipeSink] = []
         with self.proc_lock:
             self._append_pre_roll(audio_chunk)
+
             if self.ffmpeg_proc and not self.ffmpeg_proc.push(audio_chunk):
-                dead.append(self.ffmpeg_proc); self.ffmpeg_proc = None
-                if self.mp3_path: self._spawn_session_encoder_unlocked()
-            if self.monitor_proc and not self.monitor_proc.push(audio_chunk):
-                dead.append(self.monitor_proc); self.monitor_proc = None
+                dead_procs.append(self.ffmpeg_proc)
+                self.ffmpeg_proc = None
+                if self.mp3_path and (now - self._last_ffmpeg_restart) >= 3.0:
+                    self._last_ffmpeg_restart = now
+                    logging.warning("Session FFmpeg pipe broke; restarting encoder")
+                    self._spawn_session_encoder_unlocked()
+
+            if self.live_monitor:
+                if self.monitor_proc is None and (now - self._last_monitor_restart) >= 3.0:
+                    self._last_monitor_restart = now
+                    self._spawn_monitor_unlocked()
+                if self.monitor_proc and not self.monitor_proc.push(audio_chunk):
+                    dead_procs.append(self.monitor_proc)
+                    self.monitor_proc = None
+
             if self.clip_proc and not self.clip_proc.push(audio_chunk):
-                dead.append(self.clip_proc); self.clip_proc = None
-        for d in dead: d.close(wait=False)
+                dead_procs.append(self.clip_proc)
+                self.clip_proc = None
+
+        for p in dead_procs:
+            self._close_proc_async(p)
+
+    def _base_rtsp_url(self) -> str:
+        if self.rtsp_port != 554:
+            return f"rtsp://{self.ip}:{self.rtsp_port}/au:scanner.au"
+        return f"rtsp://{self.ip}/au:scanner.au"
 
     def _send_teardown_locked_worker(self):
         """Send RFC-compliant Session-authenticated TEARDOWN from the worker thread."""
@@ -1005,7 +1298,7 @@ class RTSPAudioEngine(threading.Thread):
         try:
             self.cseq += 1
             req = (
-                f"TEARDOWN rtsp://{self.ip}/au:scanner.au/ RTSP/1.0\r\n"
+                f"TEARDOWN {self._base_rtsp_url()}/ RTSP/1.0\r\n"
                 f"CSeq: {self.cseq}\r\n"
                 f"Session: {self.session_id}\r\n"
                 f"User-Agent: LinScan\r\n\r\n"
@@ -1041,11 +1334,19 @@ class RTSPAudioEngine(threading.Thread):
                         self._notify_status("STREAM BUSY")
                     else:
                         self._notify_status("RECONNECTING")
-                    logging.warning("RTSP audio interrupted (%s). Retrying in %.0fs...", err, backoff)
+                    now_m = time.monotonic()
+                    if err_text != self._last_err_key or (now_m - self._last_err_ts) >= 300.0:
+                        suffix = f" (repeated {self._err_suppressed}x)" if self._err_suppressed else ""
+                        logging.warning("RTSP audio interrupted (%s)%s. Retrying in %.0fs...", err_text, suffix, backoff)
+                        self._last_err_key = err_text
+                        self._last_err_ts = now_m
+                        self._err_suppressed = 0
+                    else:
+                        self._err_suppressed += 1
                     self._send_teardown_locked_worker()
                     self.close_sockets()
                     self.stop_event.wait(timeout=backoff)
-                    backoff = min(backoff * 1.5, 10.0)
+                    backoff = min(backoff * 1.5, 30.0)
         self.cleanup()
 
     def connect_and_stream(self):
@@ -1057,7 +1358,7 @@ class RTSPAudioEngine(threading.Thread):
         self.tcp_sock.settimeout(5.0)
         self.tcp_sock.connect((self.ip, self.rtsp_port))
 
-        base_url = f"rtsp://{self.ip}/au:scanner.au"
+        base_url = self._base_rtsp_url()
         self.cseq = 1
         self.session_id = ""
 
@@ -1134,6 +1435,8 @@ class RTSPAudioEngine(threading.Thread):
             except OSError:
                 pass
 
+        self._last_err_key = ""
+        self._err_suppressed = 0
         self._notify_status("CONNECTED")
         last_ping = time.time()
         last_rtp = time.time()
@@ -1162,7 +1465,9 @@ class RTSPAudioEngine(threading.Thread):
                     pass
 
             try:
-                data, _ = self.udp_sock.recvfrom(2048)
+                data, addr = self.udp_sock.recvfrom(2048)
+                if addr[0] != self.ip:
+                    continue
                 if len(data) >= 12 and (data[0] >> 6) == 2:
                     cc = data[0] & 0x0F
                     has_ext = bool(data[0] & 0x10)
@@ -1208,19 +1513,18 @@ class RTSPAudioEngine(threading.Thread):
                     pass
         self.tcp_sock = self.udp_sock = self.rtcp_sock = None
 
-    def _finalize_session_file(self, path: Path | None):
+    def _finalize_session_file(self, path: Path | None, start_time: datetime.datetime | None = None):
         if path and path.exists():
             try:
                 if path.stat().st_size < 20000:
                     path.unlink()
                 else:
+                    st = start_time or self.start_time
                     new_name = (
-                        f"Session_VOX_{self.start_time.strftime('%Y-%m-%d_%I-%M-%S%p')}"
+                        f"Session_VOX_{st.strftime('%Y-%m-%d_%I-%M-%S%p')}"
                         f"_to_{datetime.datetime.now().strftime('%I-%M-%S%p')}.mp3"
                     )
-                    new_path = path.parent / new_name
-                    if new_path.exists():
-                        new_path.unlink()
+                    new_path = unique_filepath(path.parent / new_name)
                     path.rename(new_path)
             except OSError as err:
                 logging.warning("Error finalizing RTSP recording: %s", err)
@@ -1232,27 +1536,39 @@ class RTSPAudioEngine(threading.Thread):
         with self.proc_lock:
             ff_proc, mon_proc = self.ffmpeg_proc, self.monitor_proc
             path_to_finalize = self.mp3_path
+            started = self.start_time
             self.ffmpeg_proc = self.monitor_proc = None
             self.mp3_path = None
-        self._close_proc(ff_proc, wait=True)
-        self._close_proc(mon_proc, wait=True)
-        self._finalize_session_file(path_to_finalize)
+        self._close_proc(ff_proc)
+        self._close_proc(mon_proc)
+        self._finalize_session_file(path_to_finalize, started)
         self._notify_status("OFF")
+
+
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
 
 
 class LinScanWebServer:
     """Embedded HTTP server exposing live HTML5 LCD and JSON telemetry."""
 
-    def __init__(self, state_provider, port: int = 8080, key_handler=None):
-        self.state_provider = state_provider; self.key_handler = key_handler
+    ALLOWED_KEYS = frozenset({"A", "B", "C", "L", "<", ">", "E", "M", "Y"})
+
+    def __init__(self, state_provider, port: int = 8080, key_handler=None, bind_host: str = "0.0.0.0"):
+        self.state_provider = state_provider
+        self.key_handler = key_handler
         self.port = port
-        self.httpd: ThreadingHTTPServer | None = None
+        self.bind_host = bind_host
+        self.httpd: _ReusableThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
 
     def start(self) -> bool:
         if self.httpd is not None:
             return True
-        provider = self.state_provider; key_cb = self.key_handler
+        provider = self.state_provider
+        key_cb = self.key_handler
+        allowed_keys = self.ALLOWED_KEYS
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args: Any):
@@ -1262,10 +1578,16 @@ class LinScanWebServer:
                 if self.path == "/api/state":
                     payload = json.dumps(provider()).encode("utf-8")
                     self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Content-Type-Options", "nosniff")
                     self.end_headers()
                     self.wfile.write(payload)
+                    return
+
+                if self.path not in ("/", "/index.html"):
+                    self.send_response(404)
+                    self.end_headers()
                     return
 
                 html = """<!DOCTYPE html>
@@ -1274,43 +1596,99 @@ class LinScanWebServer:
 body { background:#0a0a0a; color:#eee; font-family:monospace; margin:20px; }
 .lcd { background:#39FF14; color:#000; padding:16px; border-radius:10px; width:440px;
        font-size:18px; font-weight:bold; white-space:pre; line-height:1.35; margin-bottom:16px; }
+.keys { margin-bottom:12px; }
+.keys button { background:#222; color:#0ff; border:1px solid #444; padding:6px 10px;
+               margin:2px; cursor:pointer; font-weight:bold; }
 table { border-collapse:collapse; width:100%; font-family:sans-serif; font-size:13px; }
 th, td { border:1px solid #333; padding:6px 10px; text-align:left; }
 th { background:#222; color:#00FFFF; }
 </style></head><body>
 <h2>LinScan-536 Live Web Server <span id="st" style="color:#39FF14;font-size:14px;"></span></h2>
 <div class="lcd" id="lcd">Connecting...</div>
-<div style="margin-bottom:12px;"><button onclick="sk('A')" style="background:#222;color:#0ff;border:1px solid #444;padding:6px 10px;margin:2px;cursor:pointer;font-weight:bold;">SYS</button><button onclick="sk('B')" style="background:#222;color:#0ff;border:1px solid #444;padding:6px 10px;margin:2px;cursor:pointer;font-weight:bold;">DEPT</button><button onclick="sk('C')" style="background:#222;color:#0ff;border:1px solid #444;padding:6px 10px;margin:2px;cursor:pointer;font-weight:bold;">CH</button><button onclick="sk('L')" style="background:#222;color:#0ff;border:1px solid #444;padding:6px 10px;margin:2px;cursor:pointer;font-weight:bold;">AVOID</button><button onclick="sk('<')" style="background:#222;color:#0ff;border:1px solid #444;padding:6px 10px;margin:2px;cursor:pointer;font-weight:bold;">◀</button><button onclick="sk('>')" style="background:#222;color:#0ff;border:1px solid #444;padding:6px 10px;margin:2px;cursor:pointer;font-weight:bold;">▶</button><button onclick="sk('E')" style="background:#222;color:#0ff;border:1px solid #444;padding:6px 10px;margin:2px;cursor:pointer;font-weight:bold;">E</button></div>
+<div class="keys">
+  <button onclick="sk('A')">SYS</button>
+  <button onclick="sk('B')">DEPT</button>
+  <button onclick="sk('C')">CH</button>
+  <button onclick="sk('L')">AVOID</button>
+  <button onclick="sk('<')">&#9664;</button>
+  <button onclick="sk('>')">&#9654;</button>
+  <button onclick="sk('E')">E</button>
+</div>
 <table><thead><tr><th>Time</th><th>System</th><th>Department</th><th>Channel</th><th>Freq/Mod</th><th>TGID</th><th>UID</th><th>Dur</th></tr></thead>
 <tbody id="hist"></tbody></table>
 <script>
 async function poll(){
   try {
-    const r = await fetch('/api/state');
+    const r = await fetch('/api/state', {cache:'no-store'});
+    if (!r.ok) return;
     const d = await r.json();
     document.getElementById('st').textContent = `[${d.link} | ${d.status} | ${d.sig}]`;
-    document.getElementById('lcd').textContent = d.lcd.join('\\n');
-    document.getElementById('hist').innerHTML = d.history.map(row =>
-      `<tr>${row.map(c => `<td>${c}</td>`).join('')}</tr>`).join('');
+    document.getElementById('lcd').textContent = (d.lcd || []).join('\\n');
+    const tbody = document.getElementById('hist');
+    const frag = document.createDocumentFragment();
+    for (const row of (d.history || [])) {
+      const tr = document.createElement('tr');
+      for (const cell of row) {
+        const td = document.createElement('td');
+        td.textContent = cell == null ? '' : String(cell);
+        tr.appendChild(td);
+      }
+      frag.appendChild(tr);
+    }
+    tbody.replaceChildren(frag);
   } catch(e) {}
 }
-async function sk(k){await fetch('/api/key',{method:'POST',body:k});}
+async function sk(k){
+  try {
+    await fetch('/api/key', {
+      method: 'POST',
+      headers: {'Content-Type': 'text/plain', 'X-LinScan-Key': '1'},
+      body: k
+    });
+  } catch(e) {}
+}
 setInterval(poll, 500); poll();
 </script></body></html>""".encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("X-Content-Type-Options", "nosniff")
                 self.end_headers()
                 self.wfile.write(html)
+
             def do_POST(self):
-                if self.path == '/api/key' and key_cb:
-                    ln = int(self.headers.get('Content-Length', 0))
-                    k = self.rfile.read(min(ln, 8)).decode('ascii', 'ignore').strip()
-                    if k in {'A','B','C','L','<','>','E','M','Y'}: key_cb(k)
-                    self.send_response(204); self.end_headers(); return
-                self.send_response(404); self.end_headers()
+                if self.path != "/api/key":
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                if not key_cb:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                if self.headers.get("X-LinScan-Key") != "1":
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                try:
+                    ln = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                if ln < 0 or ln > 64:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                k = self.rfile.read(ln).decode("ascii", "ignore").strip()
+                if k not in allowed_keys:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                key_cb(k)
+                self.send_response(204)
+                self.end_headers()
 
         try:
-            self.httpd = ThreadingHTTPServer(("0.0.0.0", self.port), Handler)
+            self.httpd = _ReusableThreadingHTTPServer((self.bind_host, self.port), Handler)
             self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
             self.thread.start()
             return True
@@ -1355,17 +1733,19 @@ class VirtualScanner(tk.Tk):
         self.prefer_udp_control = False  # USB-first default
         self.web_enabled = False
         self.skip_short_calls = False
-        self._hidden = {}
+        self._hidden: dict[Any, set[str]] = {}
+        self._filter_job: str | None = None
         self._last_web_sync = 0.0
-        self._last_vu = None
         self._last_prune = 0.0
-        self.call_store = linscan_pro.CallStore(CONFIG_DIR / 'history.db')
+        self._last_vu_state = ("", "")
+        self._last_cc_state = ("", "")
+        self._last_alert_color = ""
+        self.call_store = linscan_pro.CallStore(CONFIG_DIR / "history.db")
 
         self.current_uid = ""
         self.current_tgid = ""
         self.current_freq = ""
         self.current_mod = ""
-        self.current_clip_path: Path | None = None
         self.scanner_ip = ""
         self.web_port = 8080
         self.retention_days = 7
@@ -1382,6 +1762,8 @@ class VirtualScanner(tk.Tk):
         self.log_dept = ScrollCatcher()
         self.log_chan = ScrollCatcher()
         self.latest_gsi: GSITelemetry | None = None
+        self.latest_gsi_time = 0.0
+        self._call_switch_streak = 0
 
         self.tg_hits: dict[str, int] = {}
         self.call_times: dict[str, float] = {}
@@ -1390,7 +1772,8 @@ class VirtualScanner(tk.Tk):
         self.history_clips: dict[str, str] = {}
         self.current_call_start: float | None = None
 
-        self.lcd_colors = ["#C0C0C0", "#FFA500", "#39FF14", "#00FFFF", "#FFB6C1", "#ADD8E6"]
+        # Authentic Uniden BCD536HP backlit LCD presets (Ice White, Amber, Green, Cyan, Rose, Sky)
+        self.lcd_colors = ["#DCE5EE", "#FFB347", "#48E038", "#5CE6E6", "#F2A8C2", "#8FC8F2"]
         self.current_color_idx = 0
         self.last_lcd_snapshot = [""] * 6
 
@@ -1423,7 +1806,7 @@ class VirtualScanner(tk.Tk):
         self.prune_audio_storage()
         self.web_server = LinScanWebServer(self._get_web_state, port=self.web_port, key_handler=self.send_key)
         self._build_ui()
-        linscan_pro.restore_history(self)
+        linscan_pro.restore_history(self, limit=MAX_HISTORY_ROWS)
 
         self.serial_queue: queue.Queue = queue.Queue(maxsize=600)
         self.serial_manager = SerialManager(
@@ -1494,24 +1877,78 @@ class VirtualScanner(tk.Tk):
         return f"{alias} ({uid_clean})" if alias else uid_clean
 
     def _build_ui(self):
-        self.faceplate = tk.Frame(self, bg="#1a1a1a", bd=4, relief=tk.RAISED)
-        self.faceplate.pack(fill=tk.X, padx=15, pady=12)
+        self.configure(bg="#08090B")
 
-        self.software_panel = tk.Frame(self, bg="#050505")
-        self.software_panel.pack(fill=tk.BOTH, expand=True, padx=15, pady=(0, 12))
+        chassis_bg = "#121418"
+        panel_bg = "#181B20"
+        pod_bg = "#13161B"
+        trim_silver = "#7C8492"
+        key_bg = "#1E2229"
+        key_active = "#313744"
 
-        self.vol_panel = tk.Frame(self.faceplate, bg="#1a1a1a")
-        self.vol_panel.pack(side=tk.LEFT, fill=tk.Y, padx=18, pady=15)
+        # Outer DIN mobile/base scanner chassis with brushed-silver accent trim
+        self.faceplate = tk.Frame(
+            self, bg=chassis_bg, bd=2, relief=tk.RIDGE,
+            highlightthickness=1, highlightbackground="#343A46"
+        )
+        self.faceplate.pack(fill=tk.X, padx=14, pady=(10, 8))
 
+        tk.Frame(self.faceplate, bg=trim_silver, height=2).pack(fill=tk.X)
+
+        # Top faceplate silkscreen branding + Alert LED bar + Telemetry readout strip
+        self.lcd_header = tk.Frame(self.faceplate, bg=panel_bg)
+        self.lcd_header.pack(fill=tk.X, padx=10, pady=(6, 4))
+
+        brand_f = tk.Frame(self.lcd_header, bg=panel_bg)
+        brand_f.pack(side=tk.LEFT)
+        tk.Label(brand_f, text="Uniden", fg="#FFFFFF", bg=panel_bg, font=(self.sans_family, 13, "bold")).pack(side=tk.LEFT)
+        tk.Label(brand_f, text=" Bearcat", fg="#9FB4CC", bg=panel_bg, font=(self.sans_family, 12, "bold italic")).pack(side=tk.LEFT)
+        tk.Label(brand_f, text="  BCD536HP", fg="#E6EDF5", bg=panel_bg, font=(self.sans_family, 11, "bold")).pack(side=tk.LEFT)
+
+        # Authentic BCD536HP multi-color Alert LED bar
+        led_f = tk.Frame(self.lcd_header, bg=panel_bg)
+        led_f.pack(side=tk.LEFT, padx=(18, 0))
+        tk.Label(led_f, text="ALERT", fg="#7E8796", bg=panel_bg, font=(self.sans_family, 7, "bold")).pack(side=tk.LEFT, padx=(0, 5))
+        self.alert_led = tk.Canvas(led_f, width=54, height=10, bg="#0B0D10", highlightthickness=1, highlightbackground="#383F4C")
+        self.alert_led.pack(side=tk.LEFT)
+        self._alert_led_rect = self.alert_led.create_rectangle(2, 2, 52, 8, fill="#1B2028", outline="")
+
+        # Recessed digital telemetry bar
+        telem_f = tk.Frame(self.lcd_header, bg="#0B0D10", highlightthickness=1, highlightbackground="#292F3A")
+        telem_f.pack(side=tk.RIGHT, padx=(8, 0))
+        self.link_label = tk.Label(telem_f, text="[USB: INIT]", fg="#39FF14", bg="#0B0D10", font=(self.mono_family, 10, "bold"))
+        self.link_label.pack(side=tk.LEFT, padx=(8, 6), pady=2)
+        self.cc_indicator = tk.Label(telem_f, text="\u2B24 CC: OFF", fg="#555555", bg="#0B0D10", font=(self.sans_family, 10, "bold"))
+        self.cc_indicator.pack(side=tk.LEFT, padx=6, pady=2)
+        self.vu_label = tk.Label(telem_f, text="VU: \u25b1\u25b1\u25b1\u25b1\u25b1", fg="#555555", bg="#0B0D10", font=(self.mono_family, 10, "bold"))
+        self.vu_label.pack(side=tk.LEFT, padx=6, pady=2)
+        self.sig_label = tk.Label(telem_f, text="SIG: \u25a1 \u25a1 \u25a1 \u25a1 \u25a1", fg="#555555", bg="#0B0D10", font=(self.mono_family, 10, "bold"))
+        self.sig_label.pack(side=tk.LEFT, padx=6, pady=2)
+        self.status_label = tk.Label(telem_f, text="CONNECTING...", fg="#39FF14", bg="#0B0D10", font=(self.mono_family, 10, "bold"))
+        self.status_label.pack(side=tk.LEFT, padx=(6, 8), pady=2)
+
+        # Main 3-zone faceplate body (Left Controls | Center Chrome-Bezel LCD | Right Knob & Keypad)
+        body = tk.Frame(self.faceplate, bg=panel_bg)
+        body.pack(fill=tk.BOTH, expand=True, padx=10, pady=(2, 8))
+
+        # --- LEFT ZONE: VOL/SQL Pod + Left-of-LCD Function Keys ---
+        self.vol_panel = tk.Frame(body, bg=panel_bg)
+        self.vol_panel.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 8), pady=4)
+
+        fader_pod = tk.Frame(self.vol_panel, bg=pod_bg, highlightthickness=1, highlightbackground="#2E3440")
+        fader_pod.pack(side=tk.LEFT, fill=tk.Y, padx=(0, 8))
+
+        sliders_row = tk.Frame(fader_pod, bg=pod_bg)
+        sliders_row.pack(fill=tk.BOTH, expand=True, padx=6, pady=6)
         for name, to_val in [("VOL", 29), ("SQL", 19)]:
-            sub = tk.Frame(self.vol_panel, bg="#1a1a1a")
-            sub.pack(side=tk.LEFT, padx=5)
-            tk.Label(sub, text=name, fg="#888888", bg="#1a1a1a", font=(self.sans_family, 11, "bold")).pack(pady=(0, 5))
+            sub = tk.Frame(sliders_row, bg=pod_bg)
+            sub.pack(side=tk.LEFT, padx=4, fill=tk.Y)
+            tk.Label(sub, text=name, fg="#AEB6C4", bg=pod_bg, font=(self.sans_family, 9, "bold")).pack(pady=(0, 3))
             slider = tk.Scale(
-                sub, from_=to_val, to=0, orient=tk.VERTICAL, bg="#111111",
-                fg="#39FF14" if name == "VOL" else "#00FFFF",
-                troughcolor="#050505", bd=1, highlightthickness=0, relief=tk.SUNKEN,
-                activebackground="#2a2a2a", length=180
+                sub, from_=to_val, to=0, orient=tk.VERTICAL, bg="#0E1014",
+                fg="#48E038" if name == "VOL" else "#5CE6E6",
+                troughcolor="#060709", bd=1, highlightthickness=0, relief=tk.SUNKEN,
+                activebackground="#343B48", sliderlength=20, width=14, length=180
             )
             slider.pack(fill=tk.Y, expand=True)
             if name == "VOL":
@@ -1523,72 +1960,100 @@ class VirtualScanner(tk.Tk):
                 self.sql_slider.bind("<ButtonPress-1>", lambda e: setattr(self, "sql_dragging", True))
                 self.sql_slider.bind("<ButtonRelease-1>", lambda e: self.send_squelch())
 
-        self.keypad_panel = tk.Frame(self.faceplate, bg="#1a1a1a")
-        self.keypad_panel.pack(side=tk.RIGHT, fill=tk.Y, padx=18, pady=15)
+        # Vertical left-of-screen hardware keys (authentic BCD536HP left bank)
+        left_keys = tk.Frame(self.vol_panel, bg=panel_bg)
+        left_keys.pack(side=tk.LEFT, fill=tk.Y)
+        side_key_style = {
+            "font": (self.sans_family, 9, "bold"), "bg": key_bg, "fg": "#E6ECF5",
+            "bd": 1, "relief": tk.RAISED, "highlightthickness": 1, "highlightbackground": "#3B424F",
+            "activebackground": key_active, "activeforeground": "#FFFFFF", "cursor": "hand2", "width": 8,
+        }
+        for label, key_code, fg_override in [
+            ("MENU", "M", "#FFFFFF"),
+            ("REPLAY ●", "Y", "#FF6B6B"),
+            ("RANGE", "R", "#E6ECF5"),
+            ("ZIP", "Z", "#E6ECF5"),
+            ("SERV", "T", "#E6ECF5"),
+            ("FUNC", "F", "#FFD166"),
+        ]:
+            st = dict(side_key_style)
+            st["fg"] = fg_override
+            tk.Button(left_keys, text=label, command=lambda k=key_code: self.send_key(k), **st).pack(
+                fill=tk.BOTH, expand=True, pady=2
+            )
 
-        self.center_panel = tk.Frame(self.faceplate, bg="#1a1a1a")
-        self.center_panel.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=10)
+        # --- RIGHT ZONE: Machined Knurled Scroll Knob + Authentic 3x4 Keypad ---
+        self.keypad_panel = tk.Frame(body, bg=panel_bg)
+        self.keypad_panel.pack(side=tk.RIGHT, fill=tk.Y, padx=(10, 0), pady=4)
 
-        self.knob = tk.Canvas(self.keypad_panel, width=100, height=100, bg="#1a1a1a", highlightthickness=0, cursor="hand2")
-        self.knob.pack(pady=(0, 12))
-        self.knob.create_oval(5, 5, 95, 95, fill="#222222", outline="#111111")
-        self.knob.create_oval(10, 10, 90, 90, fill="#777777", outline="#555555")
-        self.knob.create_oval(20, 20, 80, 80, fill="#AAAAAA", outline="")
-        self.knob.create_oval(30, 30, 70, 70, fill="#DDDDDD", outline="#888888")
-        self.knob.create_text(25, 50, text="◀", fill="#111111", font=(self.sans_family, 14, "bold"))
-        self.knob.create_text(75, 50, text="▶", fill="#111111", font=(self.sans_family, 14, "bold"))
-        self.knob.create_text(50, 50, text="PUSH\n[E]", fill="#111111", font=(self.sans_family, 8, "bold"), justify="center")
+        knob_wrap = tk.Frame(self.keypad_panel, bg=panel_bg)
+        knob_wrap.pack(pady=(0, 6))
+        self.knob = tk.Canvas(knob_wrap, width=104, height=104, bg=panel_bg, highlightthickness=0, cursor="hand2")
+        self.knob.pack()
+        # Recessed socket + brushed aluminum knurled rim
+        self.knob.create_oval(3, 3, 101, 101, fill="#0A0C0F", outline="#2E3440", width=2)
+        self.knob.create_oval(7, 7, 97, 97, fill="#8C95A3", outline="#5A6270", width=1)
+        cx, cy = 52, 52
+        for deg in range(0, 360, 15):
+            rad = math.radians(deg)
+            x1 = cx + 38 * math.cos(rad)
+            y1 = cy + 38 * math.sin(rad)
+            x2 = cx + 44 * math.cos(rad)
+            y2 = cy + 44 * math.sin(rad)
+            self.knob.create_line(x1, y1, x2, y2, fill="#454B56", width=2)
+        self.knob.create_oval(15, 15, 89, 89, fill="#C4CCD6", outline="#E5EAF0", width=1)
+        self.knob.create_oval(23, 23, 81, 81, fill="#A9B3C0", outline="#76808E", width=1)
+        self.knob.create_arc(17, 17, 87, 87, start=35, extent=110, style=tk.ARC, outline="#F4F7FA", width=2)
+        self.knob.create_text(29, 52, text="◀", fill="#1B2028", font=(self.sans_family, 12, "bold"))
+        self.knob.create_text(75, 52, text="▶", fill="#1B2028", font=(self.sans_family, 12, "bold"))
+        self.knob.create_text(52, 52, text="PUSH\n[E]", fill="#14181F", font=(self.sans_family, 8, "bold"), justify="center")
+        tk.Label(knob_wrap, text="SCROLL  /  PUSH FUNC", fg="#8791A0", bg=panel_bg, font=(self.sans_family, 7, "bold")).pack(pady=(2, 0))
 
-        self.knob.bind("<Button-1>", lambda e: self.send_key("<") if e.x < 35 else (self.send_key(">") if e.x > 65 else self.send_key("E")))
+        self.knob.bind("<Button-1>", lambda e: self.send_key("<") if e.x < 36 else (self.send_key(">") if e.x > 68 else self.send_key("E")))
         self.knob.bind("<Button-4>", lambda e: self.send_key("<"))
         self.knob.bind("<Button-5>", lambda e: self.send_key(">"))
         self.knob.bind("<MouseWheel>", lambda e: self.send_key("<") if e.delta > 0 else self.send_key(">"))
 
         btn_style = {
-            "font": (self.sans_family, 10, "bold"), "bg": "#111111", "fg": "#FFFFFF",
-            "bd": 1, "activebackground": "#333333", "activeforeground": "#FFFFFF", "cursor": "hand2"
+            "font": (self.sans_family, 10, "bold"), "bg": key_bg, "fg": "#F0F4FA",
+            "bd": 1, "relief": tk.RAISED, "highlightthickness": 1, "highlightbackground": "#3B424F",
+            "activebackground": key_active, "activeforeground": "#FFFFFF", "cursor": "hand2"
         }
         keypad_rows = [
-            [("RANGE", "R"), ("CLOSE CALL", "Q")],
-            [("MENU", "M"), ("REPLAY", "Y")],
             [("1", "1"), ("2", "2"), ("3", "3")],
             [("4", "4"), ("5", "5"), ("6", "6")],
             [("7", "7"), ("8", "8"), ("9", "9")],
-            [(". / NO", "."), ("0", "0"), ("E / YES", "E")]
+            [(". / NO", "."), ("0", "0"), ("E / YES", "E")],
         ]
         for row in keypad_rows:
-            row_f = tk.Frame(self.keypad_panel, bg="#1a1a1a")
+            row_f = tk.Frame(self.keypad_panel, bg=panel_bg)
             row_f.pack(fill=tk.X, pady=2)
             for text, key_code in row:
+                st = dict(btn_style)
+                if key_code == "E":
+                    st["fg"] = "#6CF06C"
+                elif key_code == ".":
+                    st["fg"] = "#FFB347"
                 tk.Button(
-                    row_f, text=text, width=12 if len(row) == 2 else 7, height=1,
-                    command=lambda k=key_code: self.send_key(k), **btn_style
-                ).pack(side=tk.LEFT, padx=3, expand=True)
+                    row_f, text=text, width=7, height=1,
+                    command=lambda k=key_code: self.send_key(k), **st
+                ).pack(side=tk.LEFT, padx=2, expand=True, fill=tk.X)
 
-        self.lcd_header = tk.Frame(self.center_panel, bg="#1a1a1a")
-        self.lcd_header.pack(fill=tk.X, padx=20, pady=(0, 5))
+        # --- CENTER ZONE: Chrome-Trimmed Glass LCD Bezel + Signature Wide Softkeys ---
+        self.center_panel = tk.Frame(body, bg=panel_bg)
+        self.center_panel.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=6, pady=4)
 
-        tk.Label(self.lcd_header, text="UNIDEN BCD536HP", fg="#AAAAAA", bg="#1a1a1a", font=(self.sans_family, 12, "bold")).pack(side=tk.LEFT)
-        self.link_label = tk.Label(self.lcd_header, text="[USB: INIT]", fg="#39FF14", bg="#1a1a1a", font=(self.mono_family, 11, "bold"))
-        self.link_label.pack(side=tk.LEFT, padx=(10, 0))
-
-        self.status_label = tk.Label(self.lcd_header, text="CONNECTING...", fg="#39FF14", bg="#1a1a1a", font=(self.mono_family, 12, "bold"))
-        self.status_label.pack(side=tk.RIGHT)
-        self.sig_label = tk.Label(self.lcd_header, text="SIG: \u25a1 \u25a1 \u25a1 \u25a1 \u25a1", fg="#555555", bg="#1a1a1a", font=(self.mono_family, 12, "bold"))
-        self.sig_label.pack(side=tk.RIGHT, padx=10)
-        self.vu_label = tk.Label(self.lcd_header, text="VU: \u25b1\u25b1\u25b1\u25b1\u25b1", fg="#555555", bg="#1a1a1a", font=(self.mono_family, 12, "bold"))
-        self.vu_label.pack(side=tk.RIGHT, padx=8)
-        self.cc_indicator = tk.Label(self.lcd_header, text="\u2B24 CC: OFF", fg="#555555", bg="#1a1a1a", font=(self.sans_family, 12, "bold"))
-        self.cc_indicator.pack(side=tk.RIGHT, padx=8)
-
-        self.bezel = tk.Frame(self.center_panel, bg="#050505", highlightthickness=2, highlightbackground="#333333")
-        self.bezel.pack(padx=20, pady=5, fill=tk.BOTH, expand=True)
-        self.lcd_canvas = tk.Canvas(self.bezel, bg="#050505", highlightthickness=0, cursor="hand2")
-        self.lcd_canvas.pack(fill=tk.BOTH, expand=True, padx=15, pady=15)
+        # Signature BCD536HP metallic silver-chrome frame surrounding the glossy black LCD glass
+        chrome_frame = tk.Frame(self.center_panel, bg=trim_silver, padx=2, pady=2)
+        chrome_frame.pack(fill=tk.BOTH, expand=True, pady=(0, 6))
+        self.bezel = tk.Frame(chrome_frame, bg="#080A0D", highlightthickness=1, highlightbackground="#252A33")
+        self.bezel.pack(fill=tk.BOTH, expand=True)
+        self.lcd_canvas = tk.Canvas(self.bezel, bg="#080A0D", highlightthickness=0, cursor="hand2", height=215)
+        self.lcd_canvas.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
 
         self.lcd_texts = []
         for i in range(6):
-            t = self.lcd_canvas.create_text(25, 20 + (i * 34), text="", fill="#000000", font=self.lcd_font, anchor="nw")
+            t = self.lcd_canvas.create_text(24, 18 + (i * 31), text="", fill="#091009", font=self.lcd_font, anchor="nw")
             self.lcd_texts.append(t)
 
         self.lcd_canvas.bind("<Configure>", self.draw_background)
@@ -1596,40 +2061,70 @@ class VirtualScanner(tk.Tk):
         self.lcd_canvas.bind("<Button-5>", lambda e: self.send_key(">"))
         self.lcd_canvas.bind("<MouseWheel>", lambda e: self.send_key("<") if e.delta > 0 else self.send_key(">"))
 
-        soft_f = tk.Frame(self.center_panel, bg="#1a1a1a")
-        soft_f.pack(fill=tk.X, padx=20, pady=(8, 4))
-        for text, key_code in [("SYS", "A"), ("DEPT", "B"), ("CH", "C"), ("AVOID", "L"), ("ZIP", "Z"), ("SERV", "T")]:
-            tk.Button(soft_f, text=text, height=2, command=lambda k=key_code: self.send_key(k), **btn_style).pack(side=tk.LEFT, padx=4, expand=True, fill=tk.X)
+        # Signature BCD536HP contoured softkeys directly beneath the LCD glass
+        soft_f = tk.Frame(self.center_panel, bg=panel_bg)
+        soft_f.pack(fill=tk.X, pady=(2, 0))
+        soft_style = {
+            "font": (self.sans_family, 10, "bold"), "bg": "#232832", "fg": "#FFFFFF",
+            "bd": 2, "relief": tk.RAISED, "highlightthickness": 1, "highlightbackground": "#5E6778",
+            "activebackground": "#353D4C", "activeforeground": "#FFFFFF", "cursor": "hand2", "height": 1, "pady": 5,
+        }
+        for text, key_code, fg_col in [
+            ("SYSTEM", "A", "#FFFFFF"),
+            ("DEPT", "B", "#FFFFFF"),
+            ("CHAN", "C", "#FFFFFF"),
+            ("AVOID", "L", "#FFB347"),
+            ("CLOSE CALL", "Q", "#66E0FF"),
+        ]:
+            st = dict(soft_style)
+            st["fg"] = fg_col
+            tk.Button(soft_f, text=text, command=lambda k=key_code: self.send_key(k), **st).pack(
+                side=tk.LEFT, padx=3, expand=True, fill=tk.X
+            )
 
-        self.log_ctrl_frame = tk.Frame(self.software_panel, bg="#050505")
+        tk.Frame(self.faceplate, bg="#474E5B", height=2).pack(fill=tk.X)
+
+        # --- SOFTWARE CONTROL DOCK (All LCD color, recording, Wi-Fi, web & log controls intact) ---
+        self.software_panel = tk.Frame(self, bg="#08090B")
+        self.software_panel.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 12))
+
+        self.log_ctrl_frame = tk.Frame(
+            self.software_panel, bg="#111318",
+            highlightthickness=1, highlightbackground="#262B35", padx=4, pady=4
+        )
         self.log_ctrl_frame.pack(fill=tk.X, pady=(0, 6))
 
-        qk_frame = tk.Frame(self.log_ctrl_frame, bg="#050505")
+        qk_frame = tk.Frame(self.log_ctrl_frame, bg="#111318")
         qk_frame.pack(side=tk.LEFT)
-        tk.Label(qk_frame, text="QK:", fg="#00FFFF", bg="#050505", font=(self.mono_family, 10, "bold")).pack(side=tk.LEFT, padx=(0, 4))
-        self.qk_entry = tk.Entry(qk_frame, width=8, bg="#151515", fg="#39FF14", insertbackground="#39FF14", font=(self.mono_family, 10, "bold"))
-        self.qk_entry.pack(side=tk.LEFT, padx=2)
+        tk.Label(qk_frame, text="QK:", fg="#5CE6E6", bg="#111318", font=(self.mono_family, 9, "bold")).pack(side=tk.LEFT, padx=(0, 3))
+        self.qk_entry = tk.Entry(qk_frame, width=6, bg="#0A0C10", fg="#48E038", insertbackground="#48E038", font=(self.mono_family, 9, "bold"), relief=tk.FLAT, highlightthickness=1, highlightbackground="#2E3542")
+        self.qk_entry.pack(side=tk.LEFT, padx=1)
         self.qk_entry.bind("<Return>", lambda e: self.send_quick_key())
 
-        btn_config = {"font": (self.sans_family, 9, "bold"), "bg": "#1a1a1a", "bd": 0, "cursor": "hand2", "padx": 6, "pady": 3}
-        tk.Button(qk_frame, text="SEND", fg="#39FF14", command=self.send_quick_key, **btn_config).pack(side=tk.LEFT, padx=3)
-        tk.Label(qk_frame, text="FLT:", fg="#FFA500", bg="#050505", font=(self.mono_family, 10, "bold")).pack(side=tk.LEFT, padx=(6, 2))
-        self.filter_entry = tk.Entry(qk_frame, width=10, bg="#151515", fg="#FFFFFF", insertbackground="#FFFFFF", font=(self.mono_family, 10))
-        self.filter_entry.pack(side=tk.LEFT, padx=2); self.filter_entry.bind("<KeyRelease>", lambda e: self._apply_live_filter())
+        btn_config = {
+            "font": (self.sans_family, 8, "bold"), "bg": "#1D2129", "bd": 0,
+            "highlightthickness": 0, "activebackground": "#2E3442", "activeforeground": "#FFFFFF",
+            "cursor": "hand2", "padx": 5, "pady": 4
+        }
+        tk.Button(qk_frame, text="SEND", fg="#48E038", command=self.send_quick_key, **btn_config).pack(side=tk.LEFT, padx=(2, 4))
+        tk.Label(qk_frame, text="FLT:", fg="#FFB347", bg="#111318", font=(self.mono_family, 9, "bold")).pack(side=tk.LEFT, padx=(2, 2))
+        self.filter_entry = tk.Entry(qk_frame, width=8, bg="#0A0C10", fg="#FFFFFF", insertbackground="#FFFFFF", font=(self.mono_family, 9), relief=tk.FLAT, highlightthickness=1, highlightbackground="#2E3542")
+        self.filter_entry.pack(side=tk.LEFT, padx=1)
+        self.filter_entry.bind("<KeyRelease>", lambda e: self._schedule_live_filter())
         self.min2s_btn = tk.Button(qk_frame, text="● MIN2S" if self.skip_short_calls else "○ MIN2S", fg="#39FF14" if self.skip_short_calls else "#888888", command=self.toggle_min2s, **btn_config)
         self.min2s_btn.pack(side=tk.LEFT, padx=2)
-        tk.Button(qk_frame, text="■ STOP", fg="#FF5555", command=self.stop_playback, **btn_config).pack(side=tk.LEFT, padx=2)
+        tk.Button(qk_frame, text="■ STOP", fg="#FF5555", command=self.stop_playback, **btn_config).pack(side=tk.LEFT, padx=1)
 
         for txt, fg_col, cmd in [
-            ("CLEAR", "#00FFFF", self.clear_log),
-            ("CSV", "#39FF14", self.export_csv),
-            ("FOLDER", "#00FFFF", self.open_audio_folder),
-            ("RETENTION", "#FFA500", self.set_retention),
+            ("CLEAR", "#5CE6E6", self.clear_log),
+            ("CSV", "#48E038", self.export_csv),
+            ("FOLDER", "#5CE6E6", self.open_audio_folder),
+            ("RETENTION", "#FFB347", self.set_retention),
         ]:
-            tk.Button(self.log_ctrl_frame, text=txt, fg=fg_col, command=cmd, **btn_config).pack(side=tk.RIGHT, padx=2)
+            tk.Button(self.log_ctrl_frame, text=txt, fg=fg_col, command=cmd, **btn_config).pack(side=tk.RIGHT, padx=1)
 
         self.web_btn = tk.Button(self.log_ctrl_frame, text="○ WEB", fg="#888888", command=self.toggle_web_server, **btn_config)
-        self.web_btn.pack(side=tk.RIGHT, padx=2)
+        self.web_btn.pack(side=tk.RIGHT, padx=1)
 
         self.udp_btn = tk.Button(
             self.log_ctrl_frame,
@@ -1637,34 +2132,37 @@ class VirtualScanner(tk.Tk):
             fg="#00FFFF" if self.prefer_udp_control else "#39FF14",
             command=self.toggle_udp_control, **btn_config
         )
-        self.udp_btn.pack(side=tk.RIGHT, padx=2)
+        self.udp_btn.pack(side=tk.RIGHT, padx=1)
 
-        self.ip_btn = tk.Button(self.log_ctrl_frame, text="WIFI SETUP", fg="#FFFF00", command=self.set_ip, **btn_config)
-        self.ip_btn.pack(side=tk.RIGHT, padx=2)
+        self.ip_btn = tk.Button(self.log_ctrl_frame, text="WIFI SETUP", fg="#FFD166", command=self.set_ip, **btn_config)
+        self.ip_btn.pack(side=tk.RIGHT, padx=1)
 
         self.listen_btn = tk.Button(self.log_ctrl_frame, text="○ LISTEN", fg="#888888", command=self.toggle_wifi_listen, **btn_config)
-        self.listen_btn.pack(side=tk.RIGHT, padx=2)
+        self.listen_btn.pack(side=tk.RIGHT, padx=1)
 
         self.wifi_rec_btn = tk.Button(self.log_ctrl_frame, text="○ WIFI REC", fg="#888888", command=self.toggle_wifi_record, **btn_config)
-        self.wifi_rec_btn.pack(side=tk.RIGHT, padx=2)
+        self.wifi_rec_btn.pack(side=tk.RIGHT, padx=1)
 
         self.usb_rec_btn = tk.Button(self.log_ctrl_frame, text="○ USB REC", fg="#888888", command=self.toggle_usb_record, **btn_config)
-        self.usb_rec_btn.pack(side=tk.RIGHT, padx=2)
+        self.usb_rec_btn.pack(side=tk.RIGHT, padx=1)
 
-        self.sd_rec_btn = tk.Button(self.log_ctrl_frame, text="SD REC", fg="#FF0000", command=self.toggle_sd_record, **btn_config)
-        self.sd_rec_btn.pack(side=tk.RIGHT, padx=2)
+        self.sd_rec_btn = tk.Button(self.log_ctrl_frame, text="SD REC", fg="#FF4444", command=self.toggle_sd_record, **btn_config)
+        self.sd_rec_btn.pack(side=tk.RIGHT, padx=1)
 
-        self.color_btn = tk.Button(self.log_ctrl_frame, text="LCD", fg="#FFFFFF", command=self.cycle_lcd_color, **btn_config)
-        self.color_btn.pack(side=tk.RIGHT, padx=2)
+        self.color_btn = tk.Button(
+            self.log_ctrl_frame, text="● LCD", fg=self.lcd_colors[self.current_color_idx],
+            command=self.cycle_lcd_color, **btn_config
+        )
+        self.color_btn.pack(side=tk.RIGHT, padx=1)
 
         style = ttk.Style()
         style.theme_use("default")
-        style.configure("TNotebook", background="#050505", borderwidth=0)
-        style.configure("TNotebook.Tab", background="#1a1a1a", foreground="#AAAAAA", padding=[12, 5], font=(self.sans_family, 10, "bold"))
-        style.map("TNotebook.Tab", background=[("selected", "#0055FF")], foreground=[("selected", "#FFFFFF")])
+        style.configure("TNotebook", background="#08090B", borderwidth=0)
+        style.configure("TNotebook.Tab", background="#181B22", foreground="#AAB4C4", padding=[12, 5], font=(self.sans_family, 10, "bold"))
+        style.map("TNotebook.Tab", background=[("selected", "#1E56C5")], foreground=[("selected", "#FFFFFF")])
         style.configure("Treeview", background="#FFFFFF", foreground="#000000", fieldbackground="#FFFFFF", rowheight=30, font=(self.sans_family, 11, "bold"))
-        style.configure("Treeview.Heading", background="#D0D0D0", foreground="#000000", font=(self.sans_family, 10, "bold"), relief="raised")
-        style.map("Treeview", background=[("selected", "#0055FF")], foreground=[("selected", "#FFFFFF")])
+        style.configure("Treeview.Heading", background="#D4DAE3", foreground="#10141B", font=(self.sans_family, 10, "bold"), relief="raised")
+        style.map("Treeview", background=[("selected", "#1E56C5")], foreground=[("selected", "#FFFFFF")])
 
         self.notebook = ttk.Notebook(self.software_panel)
         self.notebook.pack(fill=tk.BOTH, expand=True)
@@ -1857,40 +2355,78 @@ class VirtualScanner(tk.Tk):
         self._last_bg_size = (width, height, self.current_color_idx)
 
         self.lcd_canvas.delete("bg")
-        r, c = 20, self.lcd_colors[self.current_color_idx]
-        for coords in [
-            (0, 0, 2 * r, 2 * r),
-            (width - 2 * r, 0, width, 2 * r),
-            (0, height - 2 * r, 2 * r, height),
-            (width - 2 * r, height - 2 * r, width, height)
-        ]:
-            self.lcd_canvas.create_oval(*coords, fill=c, outline=c, tags="bg")
-        self.lcd_canvas.create_rectangle(r, 0, width - r, height, fill=c, outline=c, tags="bg")
-        self.lcd_canvas.create_rectangle(0, r, width, height - r, fill=c, outline=c, tags="bg")
+        r, c = 14, self.lcd_colors[self.current_color_idx]
+
+        # Subtle recessed outer LCD glass frame
+        for pad, col in [(0, "#1E232C"), (3, "#0A0C0F"), (5, c)]:
+            rr = max(4, r - pad)
+            x0, y0, x1, y1 = pad, pad, width - pad, height - pad
+            if x1 - x0 <= rr * 2 or y1 - y0 <= rr * 2:
+                continue
+            for coords in [
+                (x0, y0, x0 + 2 * rr, y0 + 2 * rr),
+                (x1 - 2 * rr, y0, x1, y0 + 2 * rr),
+                (x0, y1 - 2 * rr, x0 + 2 * rr, y1),
+                (x1 - 2 * rr, y1 - 2 * rr, x1, y1),
+            ]:
+                self.lcd_canvas.create_oval(*coords, fill=col, outline=col, tags="bg")
+            self.lcd_canvas.create_rectangle(x0 + rr, y0, x1 - rr, y1, fill=col, outline=col, tags="bg")
+            self.lcd_canvas.create_rectangle(x0, y0 + rr, x1, y1 - rr, fill=col, outline=col, tags="bg")
+
+        # Vertically distribute the 6 LCD lines evenly across the active screen height
+        inner_top = 16
+        line_step = max(26, min(36, (height - 32) // 6))
+        for i, txt_id in enumerate(self.lcd_texts):
+            self.lcd_canvas.coords(txt_id, 22, inner_top + (i * line_step))
+
         self.lcd_canvas.tag_lower("bg")
 
     def cycle_lcd_color(self):
         self.current_color_idx = (self.current_color_idx + 1) % len(self.lcd_colors)
+        self.color_btn.config(fg=self.lcd_colors[self.current_color_idx])
         self.save_config()
         self.draw_background()
 
     def handle_keypress(self, event):
-        widget_class = event.widget.winfo_class() if event.widget else ""
-        if widget_class in ("Entry", "TEntry", "Spinbox", "TSpinbox", "Text"):
+        if event.widget is not None:
+            try:
+                if event.widget.winfo_toplevel() != self:
+                    return
+            except Exception:
+                return
+            widget_class = event.widget.winfo_class()
+            if widget_class in ("Entry", "TEntry", "Spinbox", "TSpinbox", "Text"):
+                return
+        else:
+            widget_class = ""
+
+        # Ignore shortcuts with Ctrl (0x4), Alt/Mod1 (0x8), or Super/Mod4 (0x40) held
+        if getattr(event, "state", 0) & 0x4C:
             return
 
         sym = event.keysym
-        key = event.char.lower()
+        key = (event.char or "").lower()
+
+        if widget_class in ("Treeview", "Scale", "TScale") and sym in ("Up", "Down", "Left", "Right"):
+            return
+        if widget_class in ("Button", "TButton", "Checkbutton", "TCheckbutton", "Combobox", "TCombobox") and sym in ("space", "Return", "KP_Enter"):
+            return
+
         if sym in ("Up", "Left"):
             self.send_key("<")
-        elif sym in ("Down", "Right"):
+            return
+        if sym in ("Down", "Right"):
             self.send_key(">")
-        elif sym in ("Return", "KP_Enter"):
+            return
+        if sym in ("Return", "KP_Enter"):
             self.send_key("E")
-        elif sym == "Escape":
+            return
+        if sym == "Escape":
             self.send_key("L")
-        elif sym == "space":
+            return
+        if sym == "space":
             self.send_key("C")
+            return
 
         key_map = {
             "a": "A", "b": "B", "c": "C", "m": "M", "y": "Y", "s": "T",
@@ -1901,10 +2437,25 @@ class VirtualScanner(tk.Tk):
         elif key and key in "0123456789.":
             self.send_key(key)
 
+    def _active_recording_paths(self) -> set[Path]:
+        active: set[Path] = set()
+        if self.rtsp_engine:
+            active.update(self.rtsp_engine.active_paths())
+        if self.usb_engine:
+            active.update(self.usb_engine.active_paths())
+        resolved: set[Path] = set()
+        for p in active:
+            try:
+                resolved.add(p.resolve())
+            except OSError:
+                resolved.add(p)
+        return resolved
+
     def prune_audio_storage(self, target_dir: Path | None = None) -> int:
         base = target_dir or self.audio_dir
         if not base.exists():
             return 0
+        protected = self._active_recording_paths()
         removed = 0
         now = time.time()
         max_age_sec = self.retention_days * 86400 if self.retention_days > 0 else 0
@@ -1912,6 +2463,8 @@ class VirtualScanner(tk.Tk):
         mp3_files = []
         for f in base.rglob("*.mp3"):
             try:
+                if f.resolve() in protected:
+                    continue
                 st = f.stat()
                 if max_age_sec > 0 and (now - st.st_mtime) > max_age_sec:
                     f.unlink()
@@ -1930,6 +2483,8 @@ class VirtualScanner(tk.Tk):
                     if total_bytes <= max_bytes:
                         break
                     try:
+                        if f.resolve() in protected:
+                            continue
                         f.unlink()
                         total_bytes -= sz
                         removed += 1
@@ -2050,9 +2605,18 @@ class VirtualScanner(tk.Tk):
 
         def save_and_close():
             raw = entry.get().strip()
+            old_ip = self.scanner_ip
             if not raw:
                 self.scanner_ip = ""
                 self.save_config()
+                if self.prefer_udp_control:
+                    self.serial_manager.configure_transport("", True)
+                if self.rtsp_engine:
+                    self.record_enabled = False
+                    self.live_listen_enabled = False
+                    self.wifi_rec_btn.config(text="○ WIFI REC", fg="#888888")
+                    self.listen_btn.config(text="○ LISTEN", fg="#888888")
+                    self._ensure_rtsp_engine_state()
                 top.destroy()
                 return
             valid = validate_scanner_ip(raw)
@@ -2063,6 +2627,11 @@ class VirtualScanner(tk.Tk):
             self.save_config()
             if self.prefer_udp_control:
                 self.serial_manager.configure_transport(self.scanner_ip, self.prefer_udp_control)
+            if self.rtsp_engine and old_ip != self.scanner_ip:
+                old_eng = self.rtsp_engine
+                self.rtsp_engine = None
+                threading.Thread(target=old_eng.stop, daemon=True).start()
+                self._ensure_rtsp_engine_state()
             top.destroy()
 
         btn_f = tk.Frame(top, bg="#1a1a1a")
@@ -2159,6 +2728,31 @@ class VirtualScanner(tk.Tk):
         )
         self._ensure_rtsp_engine_state()
 
+    def _attach_finalized_clip(self, hist_id: str, db_row_id: int, final_path: Path | None):
+        """Attach a finalized per-call MP3 clip to SQLite and History UI off the hot path."""
+        if not final_path or not final_path.exists():
+            return
+        self.call_store.update_clip(db_row_id, str(final_path))
+        now = time.time()
+        if (now - self._last_prune) > 600.0:
+            self._last_prune = now
+            self.prune_audio_storage()
+
+        def _update_ui():
+            if not self.winfo_exists():
+                return
+            if self.hist_tree.exists(hist_id):
+                self.history_clips[hist_id] = str(final_path)
+                vals = list(self.hist_tree.item(hist_id, "values"))
+                if len(vals) >= 9:
+                    vals[8] = f"▶ {final_path.name}"
+                    self.hist_tree.item(hist_id, values=vals)
+
+        try:
+            self.after(0, _update_ui)
+        except Exception:
+            pass
+
     def commit_log(self):
         sys_final = clean_text_for_log(self.log_sys.full_text).strip()
         dept_final = clean_text_for_log(self.log_dept.full_text).strip()
@@ -2169,21 +2763,23 @@ class VirtualScanner(tk.Tk):
         mod_final = self.current_mod.strip()
         call_start = self.current_call_start
 
-        has_clip = bool(self.rtsp_engine and self.record_enabled and self.current_clip_path)
-
         self.active_call = False
         self.current_uid = ""
         self.current_tgid = ""
         self.current_freq = ""
         self.current_mod = ""
-        self.current_clip_path = None
         self.current_call_start = None
+        self._call_switch_streak = 0
         self.log_sys = ScrollCatcher()
         self.log_dept = ScrollCatcher()
         self.log_chan = ScrollCatcher()
 
+        has_rtsp_clip = bool(self.rtsp_engine and self.record_enabled)
+
         if not chan_final or is_status_line(chan_final):
             if not tgid_final:
+                if has_rtsp_clip:
+                    self.rtsp_engine.finalize_call_clip_async(discard=True)
                 return
             chan_final = f"TGID {tgid_final}"
 
@@ -2192,12 +2788,14 @@ class VirtualScanner(tk.Tk):
         if is_status_line(dept_final):
             dept_final = ""
 
-        tg_key = tgid_final if tgid_final else f"{dept_final}_{chan_final}" if dept_final else chan_final
+        tg_key = tgid_final if tgid_final else (f"{dept_final}_{chan_final}" if dept_final else chan_final)
 
         elapsed = max(0.0, time.time() - call_start) if call_start is not None else 0.0
         if self.skip_short_calls and elapsed < 2.0:
-            if has_clip and self.rtsp_engine: self.rtsp_engine.finalize_call_clip_async('', True, None)
+            if has_rtsp_clip:
+                self.rtsp_engine.finalize_call_clip_async(discard=True)
             return
+
         self.call_times[tg_key] = self.call_times.get(tg_key, 0.0) + elapsed
         self.tg_hits[tg_key] = self.tg_hits.get(tg_key, 0) + 1
 
@@ -2215,9 +2813,8 @@ class VirtualScanner(tk.Tk):
         full_ts_str = now_dt.strftime("%Y-%m-%d %I:%M:%S %p")
         freq_mod_display = f"{freq_final} {mod_final}".strip() if freq_final else mod_final
 
-        clip_label = "⏳ saving..." if has_clip else ""
-
         uid_display = self.format_uid_display(uid_final)
+        active_query = self.filter_entry.get().strip()
 
         if self.log_tree.exists(tg_key):
             old_vals = self.log_tree.item(tg_key, "values")
@@ -2238,27 +2835,32 @@ class VirtualScanner(tk.Tk):
         try:
             if self.log_tree.exists(tg_key):
                 self.log_tree.item(tg_key, values=row_vals, tags=(row_tag,))
-                self.log_tree.move(tg_key, "", 0)
             else:
                 self.log_tree.insert("", 0, iid=tg_key, values=row_vals, tags=(row_tag,))
-                children = self.log_tree.get_children()
-                if len(children) > MAX_LOG_ROWS:
-                    oldest_key = children[-1]
-                    self.log_tree.delete(oldest_key)
-                    self.tg_hits.pop(oldest_key, None)
-                    self.call_times.pop(oldest_key, None)
+            linscan_pro.place_row_with_filter(self.log_tree, self._hidden, tg_key, active_query, index=0)
+
+            children = self.log_tree.get_children()
+            if len(children) > MAX_LOG_ROWS:
+                oldest_key = children[-1]
+                self.log_tree.delete(oldest_key)
+                self._hidden.get(self.log_tree, set()).discard(oldest_key)
+                self.tg_hits.pop(oldest_key, None)
+                self.call_times.pop(oldest_key, None)
 
             hist_id = f"H_{time.time_ns()}"
             hist_vals = (
                 full_ts_str, sys_final, dept_final, chan_final,
                 freq_mod_display, tgid_final, self.format_uid_display(uid_final),
-                call_dur_str, clip_label
+                call_dur_str, ""
             )
             self.hist_tree.insert("", 0, iid=hist_id, values=hist_vals, tags=(row_tag,))
+            linscan_pro.place_row_with_filter(self.hist_tree, self._hidden, hist_id, active_query, index=0)
+
             hist_children = self.hist_tree.get_children()
             if len(hist_children) > MAX_HISTORY_ROWS:
                 old_h = hist_children[-1]
                 self.hist_tree.delete(old_h)
+                self._hidden.get(self.hist_tree, set()).discard(old_h)
                 self.history_clips.pop(old_h, None)
 
             if uid_final:
@@ -2272,24 +2874,42 @@ class VirtualScanner(tk.Tk):
                 )
                 if self.uid_tree.exists(uid_final):
                     self.uid_tree.item(uid_final, values=uid_vals, tags=(row_tag,))
-                    self.uid_tree.move(uid_final, "", 0)
                 else:
                     self.uid_tree.insert("", 0, iid=uid_final, values=uid_vals, tags=(row_tag,))
-                    uc = self.uid_tree.get_children()
-                    if len(uc) > MAX_UID_ROWS: self.uid_tree.delete(uc[-1]); self.uid_hits.pop(uc[-1], None)
-            db_rid = self.call_store.add_call((full_ts_str, now_str, sys_final, dept_final, chan_final, freq_mod_display, tgid_final, uid_final, elapsed, "", row_tag))
-            if has_clip and self.rtsp_engine:
-                mn = f"{now_dt.strftime('%Y%m%d_%H%M%S')}_{sanitize_filename_token(dept_final,'DEPT')}_{sanitize_filename_token(chan_final,'CHAN')}_{sanitize_filename_token(tgid_final,'CONV')}.mp3"
-                def _cb(sp, hid=hist_id, rid=db_rid):
-                    try: self.serial_queue.put_nowait(("CLIP_READY", (hid, rid, str(sp) if sp else "")))
-                    except queue.Full: pass
-                self.rtsp_engine.finalize_call_clip_async(mn, False, _cb)
+                linscan_pro.place_row_with_filter(self.uid_tree, self._hidden, uid_final, active_query, index=0)
+                uid_children = self.uid_tree.get_children()
+                if len(uid_children) > MAX_UID_ROWS:
+                    old_u = uid_children[-1]
+                    self.uid_tree.delete(old_u)
+                    self._hidden.get(self.uid_tree, set()).discard(old_u)
+                    self.uid_hits.pop(old_u, None)
+
+            db_row_id = self.call_store.add_call(
+                (
+                    full_ts_str, now_str, sys_final, dept_final, chan_final,
+                    freq_mod_display, tgid_final, uid_final, elapsed, "", row_tag,
+                ),
+                keep=MAX_HISTORY_ROWS,
+            )
+
+            if has_rtsp_clip and self.rtsp_engine:
+                meta_name = (
+                    f"{now_dt.strftime('%Y%m%d_%H%M%S')}_"
+                    f"{sanitize_filename_token(dept_final, 'DEPT')}_"
+                    f"{sanitize_filename_token(chan_final, 'CHAN')}_"
+                    f"{sanitize_filename_token(tgid_final, 'CONV')}.mp3"
+                )
+                target_clip = self.clips_dir / meta_name
+                self.rtsp_engine.finalize_call_clip_async(
+                    target_path=target_clip,
+                    discard=False,
+                    on_done=lambda fp, hid=hist_id, rid=db_row_id: self._attach_finalized_clip(hid, rid, fp),
+                )
         except Exception as e:
             logging.warning("Error writing row to activity log: %s", e)
 
     def on_closing(self):
         self.save_config()
-        self.call_store.close()
         self.record_enabled = False
         self.live_listen_enabled = False
         self.usb_record_enabled = False
@@ -2297,37 +2917,60 @@ class VirtualScanner(tk.Tk):
         if self.rtsp_engine:
             self.rtsp_engine.stop()
         if self.usb_engine:
-            self.usb_engine.stop_async()
+            self.usb_engine.stop()
         if self.serial_manager:
             self.serial_manager.stop()
         if self.playback_proc and self.playback_proc.poll() is None:
             try:
                 self.playback_proc.terminate()
+                self.playback_proc.wait(timeout=1.0)
             except Exception:
                 pass
+        self.call_store.close()
         self.destroy()
 
     def clear_log(self):
-        for tree in (self.log_tree, self.hist_tree):
-            for item in tree.get_children():
-                tree.delete(item)
+        for tree in (self.log_tree, self.hist_tree, self.uid_tree):
+            linscan_pro.clear_tree_completely(tree, self._hidden)
         self.tg_hits.clear()
         self.call_times.clear()
-        self.history_clips.clear(); self._hidden.clear(); self.call_store.clear()
+        self.uid_hits.clear()
+        self.history_clips.clear()
+        self.call_store.clear()
 
     def toggle_min2s(self):
         self.skip_short_calls = not self.skip_short_calls
-        self.min2s_btn.config(text='● MIN2S' if self.skip_short_calls else '○ MIN2S', fg='#39FF14' if self.skip_short_calls else '#888888')
+        self.min2s_btn.config(
+            text="● MIN2S" if self.skip_short_calls else "○ MIN2S",
+            fg="#39FF14" if self.skip_short_calls else "#888888",
+        )
         self.save_config()
+
     def stop_playback(self):
         if self.playback_proc and self.playback_proc.poll() is None:
             try:
-                self.playback_proc.terminate(); self.playback_proc.wait(timeout=0.5)
-            except Exception: pass
+                self.playback_proc.terminate()
+            except Exception:
+                pass
+
+    def _schedule_live_filter(self):
+        if self._filter_job is not None:
+            try:
+                self.after_cancel(self._filter_job)
+            except Exception:
+                pass
+        self._filter_job = self.after(120, self._apply_live_filter)
+
     def _apply_live_filter(self):
+        self._filter_job = None
         q = self.filter_entry.get()
+        if not q.strip():
+            for tree in (self.log_tree, self.hist_tree, self.uid_tree):
+                linscan_pro.apply_filter(tree, self._hidden, "")
+            return
         t = (self.log_tree, self.hist_tree, self.uid_tree)[self.notebook.index(self.notebook.select())]
         linscan_pro.apply_filter(t, self._hidden, q)
+
     def send_key(self, key_code: str):
         self.serial_manager.send_cmd(f"KEY,{key_code},P\r".encode("ascii"))
 
@@ -2343,6 +2986,44 @@ class VirtualScanner(tk.Tk):
         val = int(self.sql_slider.get())
         self.serial_manager.send_cmd(f"SQL,{val:02d}\r".encode("ascii"))
 
+    def _set_cc_indicator(self, text: str, color: str):
+        if self._last_cc_state != (text, color):
+            self._last_cc_state = (text, color)
+            self.cc_indicator.config(text=text, fg=color)
+
+    def _set_vu_label(self, text: str, color: str):
+        if self._last_vu_state != (text, color):
+            self._last_vu_state = (text, color)
+            self.vu_label.config(text=text, fg=color)
+
+    def _set_alert_led(self, color: str):
+        """Update the BCD536HP front-panel multi-color Alert LED only when color changes."""
+        if self._last_alert_color != color:
+            self._last_alert_color = color
+            self.alert_led.itemconfig(self._alert_led_rect, fill=color)
+
+    def _apply_gsi_to_active_call(self, parsed: GSITelemetry):
+        """Merge structured GSI XML fields into the active call, splitting on TGID change."""
+        if not self.active_call:
+            return
+        if parsed.tgid and self.current_tgid and parsed.tgid != self.current_tgid:
+            self.commit_log()
+            self._begin_active_call()
+        if parsed.system:
+            self.log_sys.update(parsed.system)
+        if parsed.department:
+            self.log_dept.update(parsed.department)
+        if parsed.channel:
+            self.log_chan.update(parsed.channel)
+        if parsed.uid:
+            self.current_uid = parsed.uid
+        if parsed.tgid:
+            self.current_tgid = parsed.tgid
+        if parsed.frequency:
+            self.current_freq = parsed.frequency
+        if parsed.modulation:
+            self.current_mod = parsed.modulation
+
     def process_serial_queue(self):
         latest_sts = None
         latest_gsi = None
@@ -2355,16 +3036,7 @@ class VirtualScanner(tk.Tk):
                 item = self.serial_queue.get_nowait()
                 msg_type = item[0]
 
-                if msg_type == "CLIP_READY":
-                    hid, rid, cp = item[1]
-                    if self.hist_tree.exists(hid):
-                        vs = list(self.hist_tree.item(hid, "values"))
-                        if len(vs) >= 9: vs[8] = f"▶ {Path(cp).name}" if (cp and Path(cp).exists()) else ""; self.hist_tree.item(hid, values=vs)
-                    if cp and Path(cp).exists():
-                        self.history_clips[hid] = cp; self.call_store.update_clip(rid, cp)
-                        if now - self._last_prune > 600.0:
-                            self._last_prune = now; threading.Thread(target=self.prune_audio_storage, daemon=True).start()
-                elif msg_type == "LINK":
+                if msg_type == "LINK":
                     badge_txt, badge_col = item[1][0], item[1][1]
                     self.link_label.config(text=f"[{badge_txt}]", fg=badge_col)
                 elif msg_type == "STATUS":
@@ -2393,53 +3065,48 @@ class VirtualScanner(tk.Tk):
                         try:
                             mode = line.split(",")[1].strip()
                             if mode == "0":
-                                self.cc_indicator.config(text="\u2B24 CC: OFF", fg="#555555")
+                                self._set_cc_indicator("\u2B24 CC: OFF", "#555555")
                             elif mode == "1":
-                                self.cc_indicator.config(text="\u2B24 CC: PRI", fg="#FF0000")
+                                self._set_cc_indicator("\u2B24 CC: PRI", "#FF0000")
                             elif mode == "2":
-                                self.cc_indicator.config(text="\u2B24 CC: DND", fg="#FFFF00")
+                                self._set_cc_indicator("\u2B24 CC: DND", "#FFFF00")
                         except Exception:
                             pass
             except queue.Empty:
                 break
 
+        parsed_gsi: GSITelemetry | None = None
         if latest_gsi:
-            parsed = parse_gsi_xml(latest_gsi)
-            if parsed:
-                self.latest_gsi = parsed
-                if self.active_call:
-                    if parsed.system:
-                        self.log_sys.update(parsed.system)
-                    if parsed.department:
-                        self.log_dept.update(parsed.department)
-                    if parsed.channel:
-                        self.log_chan.update(parsed.channel)
-                    if parsed.uid:
-                        self.current_uid = parsed.uid
-                    if parsed.tgid:
-                        self.current_tgid = parsed.tgid
-                    if parsed.frequency:
-                        self.current_freq = parsed.frequency
-                    if parsed.modulation:
-                        self.current_mod = parsed.modulation
+            parsed_gsi = parse_gsi_xml(latest_gsi)
+            if parsed_gsi:
+                self.latest_gsi = parsed_gsi
+                self.latest_gsi_time = now
 
+        # Process STS first so new calls open before merging GSI metadata from the same poll cycle.
         if latest_sts:
             self.update_display(latest_sts)
 
+        if parsed_gsi:
+            if not self.active_call and parsed_gsi.squelch_open and (parsed_gsi.channel or parsed_gsi.tgid):
+                self._begin_active_call()
+            if self.active_call:
+                self._apply_gsi_to_active_call(parsed_gsi)
+
         if self.rtsp_engine and (self.record_enabled or self.live_listen_enabled):
             if self._rtsp_status_text in ("RECONNECTING", "STREAM BUSY", "CONNECTING"):
-                vu_st = (f"AUD: {self._rtsp_status_text}", "#FFA500")
+                self._set_vu_label(f"AUD: {self._rtsp_status_text}", "#FFA500")
             else:
                 vu = self.rtsp_engine.current_vu_level if (now - self.rtsp_engine.last_vu_time < 0.35) else 0
-                vu_st = (f"VU: {'▰' * vu}{'▱' * (5 - vu)}", ["#555555", "#39FF14", "#39FF14", "#FFFF00", "#FFA500", "#FF0000"][vu])
+                vu_txt = f"VU: {'▰' * vu}{'▱' * (5 - vu)}"
+                vu_col = ["#555555", "#39FF14", "#39FF14", "#FFFF00", "#FFA500", "#FF0000"][vu]
+                self._set_vu_label(vu_txt, vu_col)
         else:
-            vu_st = ("VU: ▱▱▱▱▱", "#555555")
-        if vu_st != self._last_vu:
-            self._last_vu = vu_st; self.vu_label.config(text=vu_st[0], fg=vu_st[1])
+            self._set_vu_label("VU: ▱▱▱▱▱", "#555555")
 
         if self.web_enabled and (now - self._last_web_sync >= 0.4):
-            self._last_web_sync = now; self._refresh_web_snapshot()
-        self.after(40, self.process_serial_queue)
+            self._last_web_sync = now
+            self._refresh_web_snapshot()
+        self.after(50, self.process_serial_queue)
 
     def is_numeric_or_empty(self, s: str) -> bool:
         return s == "" or s.isdigit()
@@ -2447,14 +3114,47 @@ class VirtualScanner(tk.Tk):
     def _begin_active_call(self):
         self.active_call = True
         self.current_call_start = time.time()
+        self._call_switch_streak = 0
         self.log_sys = ScrollCatcher()
         self.log_dept = ScrollCatcher()
         self.log_chan = ScrollCatcher()
         if self.rtsp_engine and self.record_enabled:
             self.clips_dir.mkdir(parents=True, exist_ok=True)
             tmp_clip = self.clips_dir / f"clip_{int(self.current_call_start * 1000)}.mp3"
-            self.current_clip_path = tmp_clip
             self.rtsp_engine.start_call_clip(tmp_clip)
+
+    def _is_menu_screen(self, display_lines: list[str], sig_val: int, tgid_name: str, uid_raw: str) -> bool:
+        """Detect scanner menus without false-triggering on channel names."""
+        if self.latest_gsi and (time.time() - self.latest_gsi_time) < 2.0:
+            gsi_mode = self.latest_gsi.mode.upper()
+            if "MENU" in gsi_mode or "SETTING" in gsi_mode:
+                return True
+        if sig_val > 0 or tgid_name or uid_raw:
+            return False
+        top_lines = [ln.strip().upper() for ln in display_lines[:2] if ln.strip()]
+        menu_prefixes = ("MENU", "SETTINGS", "SET ", "MANAGE ", "SELECT ", "SRCH/CLOCALL")
+        return any(ln == "MENU" or ln.startswith(menu_prefixes) for ln in top_lines)
+
+    def _is_call_changed(self, call_chan: str, tgid_name: str) -> bool:
+        """Detect back-to-back call transitions while ignoring LCD scroll shifts."""
+        if tgid_name and self.current_tgid and tgid_name != self.current_tgid:
+            return True
+        old_chan = clean_text_for_log(self.log_chan.full_text).strip()
+        new_chan = clean_text_for_log(call_chan).strip()
+        if not old_chan or not new_chan or old_chan == new_chan:
+            self._call_switch_streak = 0
+            return False
+        if new_chan in old_chan or old_chan in new_chan:
+            self._call_switch_streak = 0
+            return False
+        # Check 1..3 char scrolling continuation against last_seen
+        last_seen = clean_text_for_log(self.log_chan.last_seen).strip()
+        for shift in (1, 2, 3):
+            if len(last_seen) > shift and new_chan.startswith(last_seen[shift:]):
+                self._call_switch_streak = 0
+                return False
+        self._call_switch_streak += 1
+        return self._call_switch_streak >= 2
 
     def update_display(self, line: str):
         try:
@@ -2510,11 +3210,12 @@ class VirtualScanner(tk.Tk):
                 display_txt = display_txt.replace(">", "▶")
                 display_lines.append(display_txt.ljust(26, " ")[:26])
 
+            # Only redraw changed LCD canvas rows to minimize X11/Tk CPU usage
             for i in range(6):
-                val = display_lines[i] if i < len(display_lines) else ""
-                if val != self.last_lcd_snapshot[i]:
-                    self.lcd_canvas.itemconfig(self.lcd_texts[i], text=("  " + val) if val else "")
-                    self.last_lcd_snapshot[i] = val
+                new_text = display_lines[i] if i < len(display_lines) else ""
+                if new_text != self.last_lcd_snapshot[i]:
+                    self.lcd_canvas.itemconfig(self.lcd_texts[i], text=("  " + new_text) if new_text else "")
+                    self.last_lcd_snapshot[i] = new_text
 
             for t_line in raw_lines:
                 u_match = UID_REGEX.search(t_line)
@@ -2534,15 +3235,17 @@ class VirtualScanner(tk.Tk):
             full_text_upper = "\n".join(display_lines).upper()
 
             if "CC DND" in full_text_upper:
-                self.cc_indicator.config(text="\u2B24 CC: DND", fg="#FFFF00")
+                self._set_cc_indicator("\u2B24 CC: DND", "#FFFF00")
             elif "CC PRI" in full_text_upper:
-                self.cc_indicator.config(text="\u2B24 CC: PRI", fg="#FF0000")
+                self._set_cc_indicator("\u2B24 CC: PRI", "#FF0000")
             elif "CC OFF" in full_text_upper:
-                self.cc_indicator.config(text="\u2B24 CC: OFF", fg="#555555")
+                self._set_cc_indicator("\u2B24 CC: OFF", "#555555")
 
-            if any(kw in full_text_upper for kw in ("MENU", "SETTINGS", "SELECTION")):
-                self.status_label.config(text="--- MENU ---", fg="#00FFFF")
-                self._last_scan_state = "MENU"
+            if self._is_menu_screen(display_lines, sig_val, tgid_name, uid_raw):
+                if self._last_scan_state != "MENU":
+                    self.status_label.config(text="--- MENU ---", fg="#00FFFF")
+                    self._last_scan_state = "MENU"
+                self._set_alert_led("#00CCCC")
                 if self.active_call:
                     self.commit_log()
             else:
@@ -2581,6 +3284,8 @@ class VirtualScanner(tk.Tk):
                         call_sys, call_dept, call_chan = l3, l4, l6
 
                 if is_call_active:
+                    if self.active_call and self._is_call_changed(call_chan, tgid_name):
+                        self.commit_log()
                     if not self.active_call:
                         self._begin_active_call()
                     self.log_sys.update(call_sys)
@@ -2596,12 +3301,23 @@ class VirtualScanner(tk.Tk):
                     if self._last_scan_state != "=== ACTIVE ===":
                         self.status_label.config(text="=== ACTIVE ===", fg="#FF0000")
                         self._last_scan_state = "=== ACTIVE ==="
+                    agency = classify_agency_tag(call_dept, call_chan)
+                    led_palette = {
+                        "law": "#0099FF",
+                        "fire": "#FF2A2A",
+                        "ems": "#00E676",
+                        "works": "#FFA500",
+                        "dnr": "#00CC88",
+                        "default": "#33E6FF",
+                    }
+                    self._set_alert_led(led_palette.get(agency, "#33E6FF"))
                 else:
                     if self.active_call:
                         self.commit_log()
                     if self._last_scan_state != "- SCANNING -":
                         self.status_label.config(text="- SCANNING -", fg="#39FF14")
                         self._last_scan_state = "- SCANNING -"
+                    self._set_alert_led("#1B2028")
 
             if sig_text != self._last_sig or current_sig_color != self._last_sig_color:
                 self.sig_label.config(text=sig_text, fg=current_sig_color)
