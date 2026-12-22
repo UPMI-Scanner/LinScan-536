@@ -389,6 +389,100 @@ class TestWebServerAndStateHelpers(unittest.TestCase):
             self.assertFalse(sink.alive)
             self.assertEqual(out_file.read_bytes(), b"hello world")
 
+    def test_handle_keypress_menu_arrows_and_shortcuts(self):
+        class FakeWidget:
+            def __init__(self, cls_name: str, toplevel):
+                self._cls = cls_name
+                self._top = toplevel
+
+            def winfo_class(self):
+                return self._cls
+
+            def winfo_toplevel(self):
+                return self._top
+
+        class FakeEvent:
+            def __init__(self, keysym: str, char: str = "", widget=None, state: int = 0):
+                self.keysym = keysym
+                self.char = char
+                self.widget = widget
+                self.state = state
+
+        class DummyApp:
+            def __init__(self):
+                self.sent: list[str] = []
+
+            def send_key(self, code: str):
+                self.sent.append(code)
+
+        app = DummyApp()
+        tree_w = FakeWidget("Treeview", app)
+        scale_w = FakeWidget("Scale", app)
+        btn_w = FakeWidget("Button", app)
+        entry_w = FakeWidget("Entry", app)
+        dialog_w = FakeWidget("Frame", object())
+
+        # Arrow keys & numpad arrows scroll menu even when Treeview/Scale has focus and return "break"
+        for sym, expected in [
+            ("Up", "<"), ("Left", "<"), ("KP_Up", "<"), ("KP_Left", "<"), ("less", "<"),
+            ("Down", ">"), ("Right", ">"), ("KP_Down", ">"), ("KP_Right", ">"), ("greater", ">"),
+        ]:
+            app.sent.clear()
+            res = linscan_536.VirtualScanner.handle_keypress(app, FakeEvent(sym, widget=tree_w))
+            self.assertEqual(res, "break")
+            self.assertEqual(app.sent, [expected])
+
+        app.sent.clear()
+        self.assertEqual(
+            linscan_536.VirtualScanner.handle_keypress(app, FakeEvent("Down", widget=scale_w)),
+            "break",
+        )
+        self.assertEqual(app.sent, [">"])
+
+        # Enter/Space/Escape/Letters/Numpad work even with Button focus or NumLock/CapsLock/Mod4 state
+        for ev, expected in [
+            (FakeEvent("Return", "\r", widget=btn_w), "E"),
+            (FakeEvent("KP_Enter", "", widget=btn_w, state=0x10), "E"),
+            (FakeEvent("space", " ", widget=btn_w), "C"),
+            (FakeEvent("Escape", "\x1b", widget=tree_w), "L"),
+            (FakeEvent("m", "m", widget=tree_w, state=0x10), "M"),
+            (FakeEvent("M", "", widget=tree_w, state=0x02), "M"),
+            (FakeEvent("a", "a", widget=tree_w, state=0x40), "A"),
+            (FakeEvent("KP_5", "", widget=tree_w, state=0x10), "5"),
+            (FakeEvent("KP_Decimal", "", widget=tree_w, state=0x10), "."),
+            (FakeEvent("period", ".", widget=tree_w), "."),
+            (FakeEvent("7", "7", widget=tree_w), "7"),
+        ]:
+            app.sent.clear()
+            res = linscan_536.VirtualScanner.handle_keypress(app, ev)
+            self.assertEqual(res, "break")
+            self.assertEqual(app.sent, [expected])
+
+        # Entry fields, secondary Toplevel dialogs, Ctrl/Alt chords, and non-shortcut keys are ignored
+        for ev in [
+            FakeEvent("Up", "", widget=entry_w),
+            FakeEvent("m", "m", widget=entry_w),
+            FakeEvent("Down", "", widget=dialog_w),
+            FakeEvent("c", "c", widget=tree_w, state=0x04),
+            FakeEvent("m", "m", widget=tree_w, state=0x08),
+            FakeEvent("Page_Down", "", widget=tree_w),
+        ]:
+            app.sent.clear()
+            res = linscan_536.VirtualScanner.handle_keypress(app, ev)
+            self.assertIsNone(res)
+            self.assertEqual(app.sent, [])
+
+    def test_lcd_color_presets_valid_and_distinct(self):
+        presets = linscan_536.LCD_COLOR_PRESETS
+        self.assertGreaterEqual(len(presets), 15)
+        names = [p[0] for p in presets]
+        self.assertEqual(len(names), len(set(names)))
+        for name, bg, fg, badge in presets:
+            self.assertTrue(name)
+            for col in (bg, fg, badge):
+                self.assertRegex(col, r"^#[0-9A-Fa-f]{6}$")
+            self.assertNotEqual(bg.upper(), fg.upper())
+
 
 if __name__ == "__main__":
     unittest.main()

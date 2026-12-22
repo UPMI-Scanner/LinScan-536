@@ -52,6 +52,27 @@ MAX_LOG_ROWS = 1000
 MAX_HISTORY_ROWS = 2500
 MAX_UID_ROWS = 2000
 
+# Authentic backlit + night-mode LCD presets: (name, lcd_bg, lcd_fg, button_fg)
+LCD_COLOR_PRESETS: tuple[tuple[str, str, str, str], ...] = (
+    ("Ice White", "#DCE5EE", "#091009", "#DCE5EE"),
+    ("Amber", "#FFB347", "#1A0E00", "#FFB347"),
+    ("Classic Green", "#48E038", "#061406", "#48E038"),
+    ("Cyan", "#5CE6E6", "#041818", "#5CE6E6"),
+    ("Rose", "#F2A8C2", "#1E0710", "#F2A8C2"),
+    ("Sky Blue", "#8FC8F2", "#061320", "#8FC8F2"),
+    ("Warm Gold", "#F6E05E", "#1A1500", "#F6E05E"),
+    ("Tangerine", "#FF8C42", "#1C0A00", "#FF8C42"),
+    ("Crimson Red", "#F06464", "#1A0404", "#F06464"),
+    ("Lavender", "#C4A1FF", "#120624", "#C4A1FF"),
+    ("Mint", "#A3F7BF", "#071A0E", "#A3F7BF"),
+    ("Retro Olive", "#B8C49A", "#151B0D", "#B8C49A"),
+    ("Night Green", "#0B140B", "#39FF14", "#39FF14"),
+    ("Night Amber", "#140E06", "#FFB000", "#FFB000"),
+    ("Night Cyan", "#061318", "#00E5FF", "#00E5FF"),
+    ("Night Red", "#160707", "#FF4444", "#FF4444"),
+    ("Night White", "#0D1016", "#E8F0FA", "#E8F0FA"),
+)
+
 UID_REGEX = re.compile(r"UID\s*[:\s]\s*([A-Za-z0-9_\-\. ]+)", re.IGNORECASE)
 TGID_REGEX = re.compile(r"TGID\s*[:\s]\s*([A-Za-z0-9_\-\. ]+)", re.IGNORECASE)
 FREQ_REGEX = re.compile(r"\b(\d{2,3}\.\d{3,5})\s*(?:MHz)?\b", re.IGNORECASE)
@@ -750,10 +771,12 @@ class SerialManager(threading.Thread):
                         retry_backoff = min(retry_backoff * 1.5, 8.0)
                         continue
 
+            sent_cmd = False
             while not self.cmd_queue.empty():
                 try:
                     cmd = self.cmd_queue.get_nowait()
                     self._write_raw(cmd)
+                    sent_cmd = True
                     time.sleep(0.03)
                 except Exception as err:
                     self._log_rate_limited(logging.ERROR, "cmd_write", "Command write failed: %s", err)
@@ -771,7 +794,15 @@ class SerialManager(threading.Thread):
             else:
                 poll_interval = 0.14
 
-            if now - poll_timer >= poll_interval:
+            if sent_cmd:
+                poll_timer = now
+                try:
+                    self._write_raw(b"STS\r")
+                except Exception as err:
+                    self._log_rate_limited(logging.WARNING, "poll_write", "Poll write error: %s", err)
+                    self._close_transports()
+                    continue
+            elif now - poll_timer >= poll_interval:
                 poll_timer = now
                 try:
                     if self.udp_sock and (self.udp_warned or not self.udp_verified):
@@ -1772,8 +1803,9 @@ class VirtualScanner(tk.Tk):
         self.history_clips: dict[str, str] = {}
         self.current_call_start: float | None = None
 
-        # Authentic Uniden BCD536HP backlit LCD presets (Ice White, Amber, Green, Cyan, Rose, Sky)
-        self.lcd_colors = ["#DCE5EE", "#FFB347", "#48E038", "#5CE6E6", "#F2A8C2", "#8FC8F2"]
+        # Authentic Uniden BCD536HP backlit + inverted night-mode LCD presets
+        self.lcd_presets = LCD_COLOR_PRESETS
+        self.lcd_colors = [p[1] for p in self.lcd_presets]
         self.current_color_idx = 0
         self.last_lcd_snapshot = [""] * 6
 
@@ -1814,12 +1846,13 @@ class VirtualScanner(tk.Tk):
         )
         self.serial_manager.start()
 
-        self.bind_all("<Key>", self.handle_keypress)
+        self.bind_all("<KeyPress>", self.handle_keypress)
         self.protocol("WM_DELETE_WINDOW", self.on_closing)
 
         self.process_serial_queue()
         self.update_idletasks()
         self.draw_background()
+        self._focus_scanner()
 
     def load_config(self):
         if self.config_file.exists():
@@ -1892,6 +1925,7 @@ class VirtualScanner(tk.Tk):
             highlightthickness=1, highlightbackground="#343A46"
         )
         self.faceplate.pack(fill=tk.X, padx=14, pady=(10, 8))
+        self.faceplate.bind("<Button-1>", self._focus_scanner)
 
         tk.Frame(self.faceplate, bg=trim_silver, height=2).pack(fill=tk.X)
 
@@ -1948,9 +1982,11 @@ class VirtualScanner(tk.Tk):
                 sub, from_=to_val, to=0, orient=tk.VERTICAL, bg="#0E1014",
                 fg="#48E038" if name == "VOL" else "#5CE6E6",
                 troughcolor="#060709", bd=1, highlightthickness=0, relief=tk.SUNKEN,
-                activebackground="#343B48", sliderlength=20, width=14, length=180
+                activebackground="#343B48", sliderlength=20, width=14, length=180,
+                takefocus=0,
             )
             slider.pack(fill=tk.Y, expand=True)
+            slider.bind("<KeyPress>", self.handle_keypress)
             if name == "VOL":
                 self.vol_slider = slider
                 self.vol_slider.bind("<ButtonPress-1>", lambda e: setattr(self, "vol_dragging", True))
@@ -1967,6 +2003,7 @@ class VirtualScanner(tk.Tk):
             "font": (self.sans_family, 9, "bold"), "bg": key_bg, "fg": "#E6ECF5",
             "bd": 1, "relief": tk.RAISED, "highlightthickness": 1, "highlightbackground": "#3B424F",
             "activebackground": key_active, "activeforeground": "#FFFFFF", "cursor": "hand2", "width": 8,
+            "takefocus": 0,
         }
         for label, key_code, fg_override in [
             ("MENU", "M", "#FFFFFF"),
@@ -1978,7 +2015,7 @@ class VirtualScanner(tk.Tk):
         ]:
             st = dict(side_key_style)
             st["fg"] = fg_override
-            tk.Button(left_keys, text=label, command=lambda k=key_code: self.send_key(k), **st).pack(
+            tk.Button(left_keys, text=label, command=lambda k=key_code: self._on_panel_key(k), **st).pack(
                 fill=tk.BOTH, expand=True, pady=2
             )
 
@@ -2009,15 +2046,16 @@ class VirtualScanner(tk.Tk):
         self.knob.create_text(52, 52, text="PUSH\n[E]", fill="#14181F", font=(self.sans_family, 8, "bold"), justify="center")
         tk.Label(knob_wrap, text="SCROLL  /  PUSH FUNC", fg="#8791A0", bg=panel_bg, font=(self.sans_family, 7, "bold")).pack(pady=(2, 0))
 
-        self.knob.bind("<Button-1>", lambda e: self.send_key("<") if e.x < 36 else (self.send_key(">") if e.x > 68 else self.send_key("E")))
-        self.knob.bind("<Button-4>", lambda e: self.send_key("<"))
-        self.knob.bind("<Button-5>", lambda e: self.send_key(">"))
-        self.knob.bind("<MouseWheel>", lambda e: self.send_key("<") if e.delta > 0 else self.send_key(">"))
+        self.knob.bind("<Button-1>", lambda e: self._on_panel_key("<") if e.x < 36 else (self._on_panel_key(">") if e.x > 68 else self._on_panel_key("E")))
+        self.knob.bind("<Button-4>", lambda e: self._on_panel_key("<"))
+        self.knob.bind("<Button-5>", lambda e: self._on_panel_key(">"))
+        self.knob.bind("<MouseWheel>", lambda e: self._on_panel_key("<") if e.delta > 0 else self._on_panel_key(">"))
 
         btn_style = {
             "font": (self.sans_family, 10, "bold"), "bg": key_bg, "fg": "#F0F4FA",
             "bd": 1, "relief": tk.RAISED, "highlightthickness": 1, "highlightbackground": "#3B424F",
-            "activebackground": key_active, "activeforeground": "#FFFFFF", "cursor": "hand2"
+            "activebackground": key_active, "activeforeground": "#FFFFFF", "cursor": "hand2",
+            "takefocus": 0,
         }
         keypad_rows = [
             [("1", "1"), ("2", "2"), ("3", "3")],
@@ -2036,7 +2074,7 @@ class VirtualScanner(tk.Tk):
                     st["fg"] = "#FFB347"
                 tk.Button(
                     row_f, text=text, width=7, height=1,
-                    command=lambda k=key_code: self.send_key(k), **st
+                    command=lambda k=key_code: self._on_panel_key(k), **st
                 ).pack(side=tk.LEFT, padx=2, expand=True, fill=tk.X)
 
         # --- CENTER ZONE: Chrome-Trimmed Glass LCD Bezel + Signature Wide Softkeys ---
@@ -2057,9 +2095,10 @@ class VirtualScanner(tk.Tk):
             self.lcd_texts.append(t)
 
         self.lcd_canvas.bind("<Configure>", self.draw_background)
-        self.lcd_canvas.bind("<Button-4>", lambda e: self.send_key("<"))
-        self.lcd_canvas.bind("<Button-5>", lambda e: self.send_key(">"))
-        self.lcd_canvas.bind("<MouseWheel>", lambda e: self.send_key("<") if e.delta > 0 else self.send_key(">"))
+        self.lcd_canvas.bind("<Button-1>", self._focus_scanner)
+        self.lcd_canvas.bind("<Button-4>", lambda e: self._on_panel_key("<"))
+        self.lcd_canvas.bind("<Button-5>", lambda e: self._on_panel_key(">"))
+        self.lcd_canvas.bind("<MouseWheel>", lambda e: self._on_panel_key("<") if e.delta > 0 else self._on_panel_key(">"))
 
         # Signature BCD536HP contoured softkeys directly beneath the LCD glass
         soft_f = tk.Frame(self.center_panel, bg=panel_bg)
@@ -2068,6 +2107,7 @@ class VirtualScanner(tk.Tk):
             "font": (self.sans_family, 10, "bold"), "bg": "#232832", "fg": "#FFFFFF",
             "bd": 2, "relief": tk.RAISED, "highlightthickness": 1, "highlightbackground": "#5E6778",
             "activebackground": "#353D4C", "activeforeground": "#FFFFFF", "cursor": "hand2", "height": 1, "pady": 5,
+            "takefocus": 0,
         }
         for text, key_code, fg_col in [
             ("SYSTEM", "A", "#FFFFFF"),
@@ -2078,7 +2118,7 @@ class VirtualScanner(tk.Tk):
         ]:
             st = dict(soft_style)
             st["fg"] = fg_col
-            tk.Button(soft_f, text=text, command=lambda k=key_code: self.send_key(k), **st).pack(
+            tk.Button(soft_f, text=text, command=lambda k=key_code: self._on_panel_key(k), **st).pack(
                 side=tk.LEFT, padx=3, expand=True, fill=tk.X
             )
 
@@ -2099,18 +2139,23 @@ class VirtualScanner(tk.Tk):
         tk.Label(qk_frame, text="QK:", fg="#5CE6E6", bg="#111318", font=(self.mono_family, 9, "bold")).pack(side=tk.LEFT, padx=(0, 3))
         self.qk_entry = tk.Entry(qk_frame, width=6, bg="#0A0C10", fg="#48E038", insertbackground="#48E038", font=(self.mono_family, 9, "bold"), relief=tk.FLAT, highlightthickness=1, highlightbackground="#2E3542")
         self.qk_entry.pack(side=tk.LEFT, padx=1)
-        self.qk_entry.bind("<Return>", lambda e: self.send_quick_key())
+        self.qk_entry.bind("<Return>", lambda e: (self.send_quick_key(), "break")[1])
+        self.qk_entry.bind("<KP_Enter>", lambda e: (self.send_quick_key(), "break")[1])
+        self.qk_entry.bind("<Escape>", lambda e: (self._focus_scanner(), "break")[1])
 
         btn_config = {
             "font": (self.sans_family, 8, "bold"), "bg": "#1D2129", "bd": 0,
             "highlightthickness": 0, "activebackground": "#2E3442", "activeforeground": "#FFFFFF",
-            "cursor": "hand2", "padx": 5, "pady": 4
+            "cursor": "hand2", "padx": 5, "pady": 4, "takefocus": 0,
         }
         tk.Button(qk_frame, text="SEND", fg="#48E038", command=self.send_quick_key, **btn_config).pack(side=tk.LEFT, padx=(2, 4))
         tk.Label(qk_frame, text="FLT:", fg="#FFB347", bg="#111318", font=(self.mono_family, 9, "bold")).pack(side=tk.LEFT, padx=(2, 2))
         self.filter_entry = tk.Entry(qk_frame, width=8, bg="#0A0C10", fg="#FFFFFF", insertbackground="#FFFFFF", font=(self.mono_family, 9), relief=tk.FLAT, highlightthickness=1, highlightbackground="#2E3542")
         self.filter_entry.pack(side=tk.LEFT, padx=1)
         self.filter_entry.bind("<KeyRelease>", lambda e: self._schedule_live_filter())
+        self.filter_entry.bind("<Return>", lambda e: (self._apply_live_filter(), self._focus_scanner(), "break")[2])
+        self.filter_entry.bind("<KP_Enter>", lambda e: (self._apply_live_filter(), self._focus_scanner(), "break")[2])
+        self.filter_entry.bind("<Escape>", lambda e: (self._focus_scanner(), "break")[1])
         self.min2s_btn = tk.Button(qk_frame, text="● MIN2S" if self.skip_short_calls else "○ MIN2S", fg="#39FF14" if self.skip_short_calls else "#888888", command=self.toggle_min2s, **btn_config)
         self.min2s_btn.pack(side=tk.LEFT, padx=2)
         tk.Button(qk_frame, text="■ STOP", fg="#FF5555", command=self.stop_playback, **btn_config).pack(side=tk.LEFT, padx=1)
@@ -2150,10 +2195,11 @@ class VirtualScanner(tk.Tk):
         self.sd_rec_btn.pack(side=tk.RIGHT, padx=1)
 
         self.color_btn = tk.Button(
-            self.log_ctrl_frame, text="● LCD", fg=self.lcd_colors[self.current_color_idx],
+            self.log_ctrl_frame, text="● LCD", fg=self.lcd_presets[self.current_color_idx][3],
             command=self.cycle_lcd_color, **btn_config
         )
         self.color_btn.pack(side=tk.RIGHT, padx=1)
+        self.color_btn.bind("<Button-3>", self.open_lcd_color_menu)
 
         style = ttk.Style()
         style.theme_use("default")
@@ -2164,9 +2210,10 @@ class VirtualScanner(tk.Tk):
         style.configure("Treeview.Heading", background="#D4DAE3", foreground="#10141B", font=(self.sans_family, 10, "bold"), relief="raised")
         style.map("Treeview", background=[("selected", "#1E56C5")], foreground=[("selected", "#FFFFFF")])
 
-        self.notebook = ttk.Notebook(self.software_panel)
+        self.notebook = ttk.Notebook(self.software_panel, takefocus=0)
         self.notebook.pack(fill=tk.BOTH, expand=True)
-        self.notebook.bind("<<NotebookTabChanged>>", lambda e: self._apply_live_filter())
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
+        self.notebook.bind("<KeyPress>", self.handle_keypress)
 
         self.tab_summary = tk.Frame(self.notebook, bg="#050505")
         self.notebook.add(self.tab_summary, text="  SUMMARY / CHANNEL HITS  ")
@@ -2187,7 +2234,7 @@ class VirtualScanner(tk.Tk):
         sum_scroll = tk.Scrollbar(self.tab_summary, command=self.log_tree.yview, bg="#1a1a1a")
         sum_scroll.pack(side=tk.RIGHT, fill=tk.Y)
         self.log_tree.config(yscrollcommand=sum_scroll.set)
-        self.log_tree.bind("<Double-1>", lambda e: self.send_key("C") if self.log_tree.selection() else None)
+        self.log_tree.bind("<Double-1>", lambda e: self._on_panel_key("C") if self.log_tree.selection() else None)
 
         self.tab_history = tk.Frame(self.notebook, bg="#050505")
         self.notebook.add(self.tab_history, text="  CHRONOLOGICAL CALL HISTORY & AUDIO  ")
@@ -2231,6 +2278,7 @@ class VirtualScanner(tk.Tk):
 
         for tree in (self.log_tree, self.hist_tree, self.uid_tree):
             linscan_pro.attach_sorting(tree)
+            tree.bind("<KeyPress>", self.handle_keypress)
             tree.tag_configure("law", background="#E6F0FA", foreground="#000000")
             tree.tag_configure("fire", background="#FAE6E6", foreground="#000000")
             tree.tag_configure("ems", background="#E6FAE6", foreground="#000000")
@@ -2355,10 +2403,11 @@ class VirtualScanner(tk.Tk):
         self._last_bg_size = (width, height, self.current_color_idx)
 
         self.lcd_canvas.delete("bg")
-        r, c = 14, self.lcd_colors[self.current_color_idx]
+        _name, bg_col, fg_col, _btn_col = self.lcd_presets[self.current_color_idx]
+        r = 14
 
         # Subtle recessed outer LCD glass frame
-        for pad, col in [(0, "#1E232C"), (3, "#0A0C0F"), (5, c)]:
+        for pad, col in [(0, "#1E232C"), (3, "#0A0C0F"), (5, bg_col)]:
             rr = max(4, r - pad)
             x0, y0, x1, y1 = pad, pad, width - pad, height - pad
             if x1 - x0 <= rr * 2 or y1 - y0 <= rr * 2:
@@ -2378,55 +2427,111 @@ class VirtualScanner(tk.Tk):
         line_step = max(26, min(36, (height - 32) // 6))
         for i, txt_id in enumerate(self.lcd_texts):
             self.lcd_canvas.coords(txt_id, 22, inner_top + (i * line_step))
+            self.lcd_canvas.itemconfig(txt_id, fill=fg_col)
 
         self.lcd_canvas.tag_lower("bg")
 
-    def cycle_lcd_color(self):
-        self.current_color_idx = (self.current_color_idx + 1) % len(self.lcd_colors)
-        self.color_btn.config(fg=self.lcd_colors[self.current_color_idx])
+    def set_lcd_color(self, idx: int):
+        self.current_color_idx = idx % len(self.lcd_presets)
+        self.color_btn.config(fg=self.lcd_presets[self.current_color_idx][3])
         self.save_config()
         self.draw_background()
+        self._focus_scanner()
+
+    def cycle_lcd_color(self):
+        self.set_lcd_color(self.current_color_idx + 1)
+
+    def open_lcd_color_menu(self, event):
+        menu = tk.Menu(
+            self, tearoff=0, bg="#181B20", fg="#E6ECF5",
+            activebackground="#1E56C5", activeforeground="#FFFFFF",
+            font=(self.sans_family, 9, "bold"),
+        )
+        for idx, (name, _bg, _fg, badge) in enumerate(self.lcd_presets):
+            prefix = "✓ " if idx == self.current_color_idx else "   "
+            menu.add_command(
+                label=f"{prefix}● {name}",
+                foreground=badge,
+                command=lambda i=idx: self.set_lcd_color(i),
+            )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+        return "break"
+
+    def _focus_scanner(self, event=None):
+        """Return keyboard focus to the main scanner window so shortcuts stay active."""
+        try:
+            self.focus_set()
+        except Exception:
+            pass
+
+    def _on_panel_key(self, key_code: str):
+        """Handle on-screen faceplate/knob key input on the Tk main thread."""
+        self._focus_scanner()
+        self.send_key(key_code)
+
+    def _on_tab_changed(self, event=None):
+        self._apply_live_filter()
+        try:
+            focused = self.focus_get()
+        except Exception:
+            focused = None
+        if focused not in (self.qk_entry, self.filter_entry):
+            self._focus_scanner()
 
     def handle_keypress(self, event):
-        if event.widget is not None:
-            try:
-                if event.widget.winfo_toplevel() != self:
-                    return
-            except Exception:
-                return
-            widget_class = event.widget.winfo_class()
+        widget = getattr(event, "widget", None)
+        if widget is not None:
+            if isinstance(widget, str):
+                try:
+                    if self.tk.call("winfo", "toplevel", widget) != ".":
+                        return None
+                    widget_class = str(self.tk.call("winfo", "class", widget))
+                except Exception:
+                    return None
+            else:
+                try:
+                    if hasattr(widget, "winfo_toplevel") and widget.winfo_toplevel() != self:
+                        return None
+                    widget_class = widget.winfo_class() if hasattr(widget, "winfo_class") else ""
+                except Exception:
+                    return None
             if widget_class in ("Entry", "TEntry", "Spinbox", "TSpinbox", "Text"):
-                return
-        else:
-            widget_class = ""
+                return None
 
-        # Ignore shortcuts with Ctrl (0x4), Alt/Mod1 (0x8), or Super/Mod4 (0x40) held
-        if getattr(event, "state", 0) & 0x4C:
-            return
+        # Ignore shortcuts with Ctrl (0x4) or Alt/Mod1 (0x8) held; allow Shift/CapsLock/NumLock
+        state = getattr(event, "state", 0)
+        if isinstance(state, int) and (state & 0x0C):
+            return None
 
-        sym = event.keysym
-        key = (event.char or "").lower()
+        sym = getattr(event, "keysym", "") or ""
+        key = (getattr(event, "char", "") or "").lower()
+        if not key and len(sym) == 1:
+            key = sym.lower()
 
-        if widget_class in ("Treeview", "Scale", "TScale") and sym in ("Up", "Down", "Left", "Right"):
-            return
-        if widget_class in ("Button", "TButton", "Checkbutton", "TCheckbutton", "Combobox", "TCombobox") and sym in ("space", "Return", "KP_Enter"):
-            return
-
-        if sym in ("Up", "Left"):
+        if sym in ("Up", "Left", "KP_Up", "KP_Left", "less"):
             self.send_key("<")
-            return
-        if sym in ("Down", "Right"):
+            return "break"
+        if sym in ("Down", "Right", "KP_Down", "KP_Right", "greater"):
             self.send_key(">")
-            return
+            return "break"
         if sym in ("Return", "KP_Enter"):
             self.send_key("E")
-            return
+            return "break"
         if sym == "Escape":
             self.send_key("L")
-            return
+            return "break"
         if sym == "space":
             self.send_key("C")
-            return
+            return "break"
+        if sym in ("period", "KP_Decimal"):
+            self.send_key(".")
+            return "break"
+        if sym.startswith("KP_") and len(sym) == 4 and sym[3].isdigit():
+            self.send_key(sym[3])
+            return "break"
 
         key_map = {
             "a": "A", "b": "B", "c": "C", "m": "M", "y": "Y", "s": "T",
@@ -2434,8 +2539,11 @@ class VirtualScanner(tk.Tk):
         }
         if key in key_map:
             self.send_key(key_map[key])
-        elif key and key in "0123456789.":
+            return "break"
+        if key and key in "0123456789.":
             self.send_key(key)
+            return "break"
+        return None
 
     def _active_recording_paths(self) -> set[Path]:
         active: set[Path] = set()
@@ -2979,12 +3087,14 @@ class VirtualScanner(tk.Tk):
         self.last_vol_change = time.time()
         val = int(self.vol_slider.get())
         self.serial_manager.send_cmd(f"VOL,{val:02d}\r".encode("ascii"))
+        self._focus_scanner()
 
     def send_squelch(self):
         self.sql_dragging = False
         self.last_sql_change = time.time()
         val = int(self.sql_slider.get())
         self.serial_manager.send_cmd(f"SQL,{val:02d}\r".encode("ascii"))
+        self._focus_scanner()
 
     def _set_cc_indicator(self, text: str, color: str):
         if self._last_cc_state != (text, color):
