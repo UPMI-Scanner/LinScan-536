@@ -29,6 +29,7 @@ import select
 import shutil
 import socket
 import subprocess
+import termios
 import threading
 import time
 import tkinter as tk
@@ -44,9 +45,12 @@ BAUD_RATE = 115200
 UDP_SCANNER_PORT = 50536
 DEFAULT_RTP_CLIENT_PORT = 50538  # Even/odd pair 50538-50539 (friendly for UFW rules)
 RTSP_KEEPALIVE_DEFAULT_SEC = 15.0
-RTSP_STALL_TIMEOUT_SEC = 10.0
+RTSP_STALL_TIMEOUT_SEC = 12.0
 UDP_NO_REPLY_TIMEOUT_SEC = 8.0
 USB_NO_REPLY_TIMEOUT_SEC = 12.0
+USB_CMD_RESPONSE_TIMEOUT_SEC = 0.85
+UDP_CMD_RESPONSE_TIMEOUT_SEC = 1.2
+USB_WRITE_TIMEOUT_SEC = 1.5
 PRE_ROLL_MAX_BYTES = 4000  # ~0.5 sec of 8kHz 8-bit mu-law audio
 MAX_LOG_ROWS = 1000
 MAX_HISTORY_ROWS = 2500
@@ -123,6 +127,20 @@ class GSITelemetry:
     rssi: int = 0
     squelch_open: bool = False
     mute: bool = False
+    vol: int | None = None
+    sql: int | None = None
+    cc_mode: str = ""
+
+
+def _normalize_freq_display(raw_freq: str) -> str:
+    """Normalize BCD536HP frequency strings like ' 853.4500MHz' or '851.0125'."""
+    cleaned = raw_freq.strip()
+    if not cleaned:
+        return ""
+    if cleaned.upper().endswith("MHZ"):
+        num_part = cleaned[:-3].strip()
+        return f"{num_part} MHz" if num_part else ""
+    return cleaned
 
 
 def parse_gsi_xml(raw_line: str) -> GSITelemetry | None:
@@ -130,7 +148,11 @@ def parse_gsi_xml(raw_line: str) -> GSITelemetry | None:
     xml_start = raw_line.find("<ScannerInfo")
     if xml_start == -1:
         return None
-    xml_payload = raw_line[xml_start:].strip()
+    xml_end = raw_line.find("</ScannerInfo>", xml_start)
+    if xml_end != -1:
+        xml_payload = raw_line[xml_start:xml_end + len("</ScannerInfo>")].strip()
+    else:
+        xml_payload = raw_line[xml_start:].strip()
     try:
         root = ET.fromstring(xml_payload)
     except ET.ParseError as err:
@@ -150,6 +172,8 @@ def parse_gsi_xml(raw_line: str) -> GSITelemetry | None:
     site_el = root.find("Site")
     if site_el is not None:
         telemetry.site = site_el.attrib.get("Name", "").strip()
+        if not telemetry.modulation:
+            telemetry.modulation = site_el.attrib.get("Mod", "").strip()
 
     tgid_el = root.find("TGID")
     if tgid_el is not None:
@@ -157,19 +181,20 @@ def parse_gsi_xml(raw_line: str) -> GSITelemetry | None:
         raw_tgid = tgid_el.attrib.get("TGID", "").strip()
         nums = NUM_REGEX.findall(raw_tgid)
         telemetry.tgid = nums[-1] if nums else raw_tgid
-        telemetry.modulation = tgid_el.attrib.get("Mod", "").strip()
+        if tgid_el.attrib.get("Mod", "").strip():
+            telemetry.modulation = tgid_el.attrib.get("Mod", "").strip()
 
     conv_el = root.find("ConvFrequency")
     if conv_el is not None:
         if not telemetry.channel:
             telemetry.channel = conv_el.attrib.get("Name", "").strip()
-        telemetry.frequency = conv_el.attrib.get("Freq", "").strip()
+        telemetry.frequency = _normalize_freq_display(conv_el.attrib.get("Freq", ""))
         if not telemetry.modulation:
             telemetry.modulation = conv_el.attrib.get("Mod", "").strip()
 
     site_freq_el = root.find("SiteFrequency")
     if site_freq_el is not None and not telemetry.frequency:
-        telemetry.frequency = site_freq_el.attrib.get("Freq", "").strip()
+        telemetry.frequency = _normalize_freq_display(site_freq_el.attrib.get("Freq", ""))
 
     uid_el = root.find("UnitID")
     if uid_el is not None:
@@ -178,11 +203,27 @@ def parse_gsi_xml(raw_line: str) -> GSITelemetry | None:
             raw_uid = raw_uid[4:].strip()
         telemetry.uid = raw_uid
 
+    dw_el = root.find("DualWatch")
+    if dw_el is not None:
+        cc_val = dw_el.attrib.get("CC", "").strip().upper()
+        if cc_val in ("OFF", "0"):
+            telemetry.cc_mode = "0"
+        elif cc_val in ("PRI", "PRIORITY", "1"):
+            telemetry.cc_mode = "1"
+        elif cc_val in ("DND", "2"):
+            telemetry.cc_mode = "2"
+
     prop_el = root.find("Property")
     if prop_el is not None:
         sig_str = prop_el.attrib.get("Sig", "0").strip()
         if sig_str.isdigit():
             telemetry.rssi = min(int(sig_str), 5)
+        vol_str = prop_el.attrib.get("VOL", "").strip()
+        if vol_str.isdigit():
+            telemetry.vol = int(vol_str)
+        sql_str = prop_el.attrib.get("SQL", "").strip()
+        if sql_str.isdigit():
+            telemetry.sql = int(sql_str)
         telemetry.mute = prop_el.attrib.get("Mute", "").upper() == "MUTE"
         sql_val = prop_el.attrib.get("P25Status", "")
         telemetry.squelch_open = not telemetry.mute and (
@@ -406,10 +447,101 @@ def unique_filepath(path: Path) -> Path:
     return parent / f"{stem}_{time.time_ns()}{suffix}"
 
 
+def discover_wifi_scanners(
+    udp_port: int = UDP_SCANNER_PORT,
+    timeout: float = 1.2,
+    extra_ips: list[str] | None = None,
+) -> list[tuple[str, str]]:
+    """
+    ProScan-style LAN discovery for Uniden BCD536HP scanners on UDP 50536.
+    Probes the local /24 subnet + broadcast with MDL\\r and returns [(ip, model), ...].
+    """
+    local_ip = ""
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 80))
+        local_ip = probe.getsockname()[0]
+    except OSError:
+        pass
+    finally:
+        probe.close()
+
+    targets: list[str] = []
+    if extra_ips:
+        for ip in extra_ips:
+            valid = validate_scanner_ip(ip)
+            if valid and valid not in targets:
+                targets.append(valid)
+
+    if local_ip:
+        try:
+            net = ipaddress.IPv4Network(f"{local_ip}/24", strict=False)
+            for host in net.hosts():
+                host_str = str(host)
+                if host_str != local_ip and host_str not in targets:
+                    targets.append(host_str)
+        except ValueError:
+            pass
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    found: dict[str, str] = {}
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.setblocking(False)
+        for bcast in ("255.255.255.255",):
+            try:
+                sock.sendto(b"MDL\r", (bcast, udp_port))
+            except OSError:
+                pass
+        for ip in targets:
+            try:
+                sock.sendto(b"MDL\r", (ip, udp_port))
+            except OSError:
+                pass
+
+        deadline = time.monotonic() + max(0.3, timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            readable, _, _ = select.select([sock], [], [], min(remaining, 0.15))
+            if not readable:
+                continue
+            while True:
+                try:
+                    data, addr = sock.recvfrom(4096)
+                except BlockingIOError:
+                    break
+                except OSError:
+                    break
+                reply = data.decode("latin-1", errors="ignore").strip()
+                if reply.upper().startswith("MDL,"):
+                    model = reply.split(",", 1)[1].strip() or "Uniden"
+                    found[addr[0]] = model
+    finally:
+        sock.close()
+
+    return sorted(found.items(), key=lambda x: ipaddress.IPv4Address(x[0]))
+
+
+def _disable_hupcl(ser: serial.Serial | None):
+    """Disable HUPCL on Linux ttyACM so closing the port does not drop/toggle DTR."""
+    if not ser or not getattr(ser, "is_open", False):
+        return
+    try:
+        fd = ser.fileno()
+        attrs = termios.tcgetattr(fd)
+        attrs[2] &= ~termios.HUPCL
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    except Exception:
+        pass
+
+
 def _safe_close_serial(ser: serial.Serial | None):
     """Cancel pending TX and flush kernel buffers before closing CDC-ACM serial ports."""
     if not ser:
         return
+    _disable_hupcl(ser)
     try:
         ser.cancel_write()
     except Exception:
@@ -534,10 +666,17 @@ class ScrollCatcher:
 
 class SerialManager(threading.Thread):
     """
-    Dedicated background control worker thread.
+    Dedicated ProScan-grade background control worker thread.
     Defaults strictly to USB Serial (/dev/ttyACM* or /dev/ttyUSB*) and supports
-    explicit, thread-safe switching to Wi-Fi UDP (port 50536) with heartbeat
-    timeout detection, poll backoff, and multi-packet XML reassembly.
+    explicit, thread-safe switching to Wi-Fi UDP (port 50536).
+
+    Key anti-freeze architecture (modeled after ProScan for Windows):
+      - Strict half-duplex request-response pacing (never floods/pipelines the
+        BCD536HP USB CDC-ACM buffer or BC-WF1 Wi-Fi dongle while a reply is pending)
+      - Full multi-line CR-delimited GSI XML reassembly (GSI,<XML>,\\r... </ScannerInfo>\\r)
+      - Automatic Wi-Fi UDP failover if the BCD536HP USB interface wedges and a
+        Wi-Fi scanner IP is configured (zero downtime)
+      - Monotonic watchdog timers immune to NTP clock adjustments
     """
 
     def __init__(
@@ -560,6 +699,7 @@ class SerialManager(threading.Thread):
         self.udp_port = udp_port
         self._active_ip = self.scanner_ip
         self._active_udp_port = self.udp_port
+        self._active_tty = ""
         self.serial_buffer = b""
         self.udp_buffer = b""
         self.last_udp_rx = 0.0
@@ -568,6 +708,11 @@ class SerialManager(threading.Thread):
         self.udp_reconnect_after = 30.0
         self.udp_verified = False
         self.last_serial_rx = 0.0
+        self._in_flight_cmd: bytes | None = None
+        self._in_flight_since = 0.0
+        self._usb_consecutive_failures = 0
+        self._udp_failover_active = False
+        self._consecutive_write_timeouts = 0
         self._log_throttle: dict[str, tuple[float, int]] = {}
 
     def _log_rate_limited(self, level: int, key: str, msg: str, *args, interval: float = 300.0):
@@ -628,11 +773,14 @@ class SerialManager(threading.Thread):
         if status_text is not None and status_color is not None:
             self._put_q(("STATUS", (status_text, status_color)))
 
-    def _write_raw(self, payload: bytes):
+    def _write_raw(self, payload: bytes, track_in_flight: bool = True):
         if self.udp_sock and self._active_ip:
             self.udp_sock.sendto(payload, (self._active_ip, self._active_udp_port))
         elif self.ser and self.ser.is_open:
             self.ser.write(payload)
+        if track_in_flight:
+            self._in_flight_cmd = payload
+            self._in_flight_since = time.monotonic()
 
     def _sync_clock(self):
         now = datetime.datetime.now()
@@ -645,25 +793,68 @@ class SerialManager(threading.Thread):
         self._reconnect_event.wait(timeout=seconds)
 
     def _drain_buffer_lines(self, buf: bytes, recover_frames: bool = False) -> tuple[list[str], bytes]:
-        """Split complete CR-terminated scanner lines while keeping partial XML chunks."""
-        if len(buf) > 16384:
-            buf = buf[-4096:]
+        """
+        Extract complete scanner responses while properly reassembling multi-line
+        CR-delimited Uniden GSI XML payloads (GSI,<XML>,\\r... </ScannerInfo>\\r).
+        """
+        if len(buf) > 32768:
+            buf = buf[-8192:]
         lines: list[str] = []
-        while b"\r" in buf:
+
+        while buf:
+            buf = buf.lstrip(b"\r\n\x00")
+            if not buf:
+                break
+
+            # Recover cleanly if a dropped UDP packet left garbage before a valid frame header.
+            if recover_frames and not buf.startswith(KNOWN_REPLY_PREFIXES):
+                m = PROTO_FRAME_REGEX.search(buf)
+                if m:
+                    buf = buf[m.start():]
+                else:
+                    if b"\r" not in buf:
+                        break
+                    _, buf = buf.split(b"\r", 1)
+                    continue
+
+            # Multi-line (or single-line) GSI XML payload reassembly
+            if buf.startswith((b"GSI,<", b"GSI,<?")):
+                end_tag = b"</ScannerInfo>"
+                end_pos = buf.find(end_tag)
+                if end_pos != -1:
+                    after_tag = end_pos + len(end_tag)
+                    cr_pos = buf.find(b"\r", after_tag)
+                    if cr_pos != -1:
+                        raw_gsi = buf[:cr_pos]
+                        buf = buf[cr_pos + 1:]
+                    else:
+                        raw_gsi = buf[:after_tag]
+                        buf = buf[after_tag:]
+                    collapsed = b" ".join(raw_gsi.replace(b"\n", b"\r").split(b"\r"))
+                    line = collapsed.decode("latin-1", errors="ignore").strip()
+                    if line:
+                        lines.append(line)
+                    continue
+
+                # Truncated GSI followed by a newer top-level protocol frame: drop stale prefix
+                m = PROTO_FRAME_REGEX.search(buf, 4)
+                if m:
+                    buf = buf[m.start():]
+                    continue
+                # Otherwise wait for remaining XML chunks to arrive
+                break
+
+            if b"\r" not in buf:
+                break
             raw_line, buf = buf.split(b"\r", 1)
-            if recover_frames:
-                # Recover cleanly if a dropped UDP packet left a truncated fragment before a fresh frame.
-                if raw_line.startswith(b"GSI,") and b"</ScannerInfo>" not in raw_line:
-                    m = PROTO_FRAME_REGEX.search(raw_line, 4)
-                    if m:
-                        raw_line = raw_line[m.start():]
-                elif not raw_line.startswith(KNOWN_REPLY_PREFIXES):
-                    m = PROTO_FRAME_REGEX.search(raw_line)
-                    if m:
-                        raw_line = raw_line[m.start():]
+            if recover_frames and not raw_line.startswith(KNOWN_REPLY_PREFIXES):
+                m = PROTO_FRAME_REGEX.search(raw_line)
+                if m:
+                    raw_line = raw_line[m.start():]
             line = raw_line.decode("latin-1", errors="ignore").strip()
             if line:
                 lines.append(line)
+
         return lines, buf
 
     def _wait_serial_readable(self, max_wait: float = 0.025):
@@ -679,20 +870,61 @@ class SerialManager(threading.Thread):
                 pass
         time.sleep(min(max_wait, 0.015))
 
+    def _probe_serial_port(self, ser: serial.Serial, timeout: float = 1.0) -> bool:
+        """Send MDL\\r and wait for a complete reply before starting normal polling."""
+        ser.write(b"MDL\r")
+        deadline = time.monotonic() + timeout
+        buf = b""
+        while time.monotonic() < deadline and not self.stop_event.is_set() and not self._reconnect_event.is_set():
+            try:
+                fd = ser.fileno()
+                wait_s = min(0.05, max(0.005, deadline - time.monotonic()))
+                readable, _, _ = select.select([fd], [], [], wait_s)
+                if not readable and not ser.in_waiting:
+                    continue
+                waiting = ser.in_waiting or 1
+                chunk = ser.read(waiting)
+                if chunk:
+                    buf += chunk
+                    if b"\r" in buf:
+                        return True
+            except Exception:
+                return False
+        return False
+
+    def _probe_udp_reachable(self, ip: str, port: int, timeout: float = 1.0) -> bool:
+        """Quickly verify whether the BCD536HP Wi-Fi UDP endpoint responds to MDL\\r."""
+        if not ip:
+            return False
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(timeout)
+            sock.sendto(b"MDL\r", (ip, port))
+            data, addr = sock.recvfrom(4096)
+            return addr[0] == ip and bool(data.strip())
+        except OSError:
+            return False
+        finally:
+            sock.close()
+
     def run(self):
         poll_timer = 0.0
         poll_cycle = 0
         retry_backoff = 1.5
-        poll_map = {3: b"GSI\r", 9: b"GSI\r", 14: b"GSI\r", 5: b"VOL\r", 10: b"SQL\r", 0: b"CLC\r"}
+        # GSI already carries VOL, SQL, Close Call (CC), TGID, UID, Freq, and RSSI.
+        # Keep bus traffic lean like ProScan: STS + periodic GSI (1 in 5 ticks).
+        poll_map = {4: b"GSI\r"}
 
         while not self.stop_event.is_set():
             if self._reconnect_event.is_set():
                 self._reconnect_event.clear()
                 retry_backoff = 1.5
+                self._usb_consecutive_failures = 0
+                self._udp_failover_active = False
                 self._close_transports()
 
             with self._transport_lock:
-                use_udp = self.prefer_udp
+                use_udp = self.prefer_udp or self._udp_failover_active
                 target_ip = self.scanner_ip
                 target_port = self.udp_port
 
@@ -700,6 +932,7 @@ class SerialManager(threading.Thread):
             if not connected:
                 if use_udp:
                     if not target_ip:
+                        self._udp_failover_active = False
                         self._emit_link("WIFI: NO IP", "#FF0033", "SET WIFI IP FIRST", "#FF0033")
                         self._wait_retry(2.0)
                         continue
@@ -711,10 +944,14 @@ class SerialManager(threading.Thread):
                         self._active_udp_port = target_port
                         self.udp_buffer = b""
                         self.udp_warned = False
-                        self.last_udp_rx = time.time()
+                        self.last_udp_rx = time.monotonic()
                         self.udp_verified = False
+                        self._in_flight_cmd = None
+                        self._in_flight_since = 0.0
                         self._write_raw(b"STS\r")
-                        self._emit_link("WIFI: WAIT", "#FFFF00", f"WIFI WAIT ({target_ip})", "#FFFF00")
+                        poll_timer = time.monotonic()
+                        badge = "WIFI: FAILOVER" if self._udp_failover_active else "WIFI: WAIT"
+                        self._emit_link(badge, "#FFFF00", f"WIFI WAIT ({target_ip})", "#FFFF00")
                         retry_backoff = 1.5
                     except OSError as err:
                         self._log_rate_limited(logging.WARNING, "udp_init", "UDP transport init failed: %s", err)
@@ -726,32 +963,59 @@ class SerialManager(threading.Thread):
                 else:
                     ports = find_uniden_ports()
                     if not ports:
+                        self._usb_consecutive_failures += 1
+                        if self._usb_consecutive_failures >= 2 and target_ip and self._probe_udp_reachable(target_ip, target_port):
+                            logging.warning("No USB serial port found; automatically failing over to Wi-Fi UDP (%s)", target_ip)
+                            self._udp_failover_active = True
+                            retry_backoff = 1.5
+                            continue
                         self._emit_link("USB: NONE", "#FF0033", "NO USB DETECTED", "#FF0033")
                         self._wait_retry(retry_backoff)
-                        retry_backoff = min(retry_backoff * 1.5, 5.0)
+                        retry_backoff = min(retry_backoff * 1.5, 10.0)
                         continue
 
                     last_err_msg = ""
                     for p in ports:
                         candidate_ser: serial.Serial | None = None
                         try:
-                            candidate_ser = serial.Serial(p, BAUD_RATE, timeout=0.05, write_timeout=0.3)
-                            # Probe TX path before announcing CONNECTED so hung CDC-ACM ports fail fast.
-                            candidate_ser.write(b"MDL\r")
+                            candidate_ser = serial.Serial()
+                            candidate_ser.port = p
+                            candidate_ser.baudrate = BAUD_RATE
+                            candidate_ser.timeout = 0.05
+                            candidate_ser.write_timeout = USB_WRITE_TIMEOUT_SEC
+                            candidate_ser.rtscts = False
+                            candidate_ser.dsrdtr = False
+                            candidate_ser.xonxoff = False
+                            candidate_ser.open()
+                            _disable_hupcl(candidate_ser)
+                            try:
+                                candidate_ser.reset_input_buffer()
+                            except Exception:
+                                pass
+                            # Half-duplex handshake: wait for MDL reply before starting polls
+                            if not self._probe_serial_port(candidate_ser, timeout=1.0):
+                                raise serial.SerialTimeoutException("No reply to MDL probe")
                             self.ser = candidate_ser
                             candidate_ser = None
-                            self.last_serial_rx = time.time()
+                            self._active_tty = p
+                            self.last_serial_rx = time.monotonic()
                             self.serial_buffer = b""
+                            self._in_flight_cmd = None
+                            self._in_flight_since = 0.0
+                            self._usb_consecutive_failures = 0
+                            self._consecutive_write_timeouts = 0
                             retry_backoff = 1.5
                             self._clear_log_throttle("usb_")
                             port_name = Path(p).name
                             self._emit_link(f"USB: {port_name}", "#39FF14", f"CONNECTED ({port_name})", "#39FF14")
                             self._sync_clock()
+                            poll_timer = time.monotonic()
                             break
                         except Exception as err:
                             _safe_close_serial(candidate_ser)
                             _safe_close_serial(self.ser)
                             self.ser = None
+                            self._usb_consecutive_failures += 1
                             self._log_rate_limited(
                                 logging.WARNING,
                                 f"usb_open_{p}_{type(err).__name__}",
@@ -767,50 +1031,67 @@ class SerialManager(threading.Thread):
                     if not self.ser:
                         if last_err_msg:
                             self._emit_link("USB: ERROR", "#FF0033", last_err_msg, "#FF0033")
+                        # If USB is wedged and Wi-Fi scanner IP is configured, fail over cleanly instead of freezing
+                        if self._usb_consecutive_failures >= 2 and target_ip and self._probe_udp_reachable(target_ip, target_port):
+                            logging.warning("USB serial wedged (%s); automatically failing over to Wi-Fi UDP (%s)", last_err_msg, target_ip)
+                            self._udp_failover_active = True
+                            retry_backoff = 1.5
+                            continue
                         self._wait_retry(retry_backoff)
-                        retry_backoff = min(retry_backoff * 1.5, 8.0)
+                        retry_backoff = min(retry_backoff * 1.5, 30.0)
                         continue
 
-            sent_cmd = False
-            while not self.cmd_queue.empty():
+            now = time.monotonic()
+            resp_timeout = UDP_CMD_RESPONSE_TIMEOUT_SEC if self.udp_sock else USB_CMD_RESPONSE_TIMEOUT_SEC
+            if self._in_flight_cmd is not None and (now - self._in_flight_since) >= resp_timeout:
+                # Previous command timed out without reply; release the half-duplex gate
+                self._in_flight_cmd = None
+
+            # User commands take priority once the scanner is ready (or after a short 150ms grace window)
+            if not self.cmd_queue.empty() and (
+                self._in_flight_cmd is None or (now - self._in_flight_since) >= 0.15
+            ):
                 try:
                     cmd = self.cmd_queue.get_nowait()
                     self._write_raw(cmd)
-                    sent_cmd = True
-                    time.sleep(0.03)
+                    self._consecutive_write_timeouts = 0
+                    poll_timer = now - 0.10  # Prompt quick STS refresh once key reply arrives
+                except serial.SerialTimeoutException as err:
+                    self._consecutive_write_timeouts += 1
+                    self._log_rate_limited(logging.ERROR, "cmd_write", "Command write timeout: %s", err)
+                    if self._consecutive_write_timeouts >= 2:
+                        self._close_transports()
+                        continue
                 except Exception as err:
                     self._log_rate_limited(logging.ERROR, "cmd_write", "Command write failed: %s", err)
                     self._close_transports()
-                    break
+                    continue
 
             if not (self.ser and self.ser.is_open) and not self.udp_sock:
                 continue
 
-            now = time.time()
-
-            # Pace polling cleanly: 140ms on USB, 200ms on healthy Wi-Fi, 1.5s backoff when Wi-Fi silent
+            # ProScan-style half-duplex polling: only send next poll when no command is in flight
             if self.udp_sock:
-                poll_interval = 1.5 if (self.udp_warned or not self.udp_verified) else 0.20
+                poll_interval = 1.5 if (self.udp_warned or not self.udp_verified) else 0.25
             else:
-                poll_interval = 0.14
+                poll_interval = 0.20
 
-            if sent_cmd:
-                poll_timer = now
-                try:
-                    self._write_raw(b"STS\r")
-                except Exception as err:
-                    self._log_rate_limited(logging.WARNING, "poll_write", "Poll write error: %s", err)
-                    self._close_transports()
-                    continue
-            elif now - poll_timer >= poll_interval:
+            if self._in_flight_cmd is None and (now - poll_timer) >= poll_interval:
                 poll_timer = now
                 try:
                     if self.udp_sock and (self.udp_warned or not self.udp_verified):
-                        # Lightweight probe while waiting for Wi-Fi dongle to respond
                         self._write_raw(b"STS\r")
                     else:
-                        poll_cycle = (poll_cycle + 1) % 15
+                        poll_cycle = (poll_cycle + 1) % 5
                         self._write_raw(poll_map.get(poll_cycle, b"STS\r"))
+                    self._consecutive_write_timeouts = 0
+                except serial.SerialTimeoutException as err:
+                    self._consecutive_write_timeouts += 1
+                    self._log_rate_limited(logging.WARNING, "poll_write_to", "Poll write timeout (%dx): %s", self._consecutive_write_timeouts, err)
+                    if self._consecutive_write_timeouts >= 2:
+                        self._usb_consecutive_failures += 1
+                        self._close_transports()
+                        continue
                 except Exception as err:
                     self._log_rate_limited(logging.WARNING, "poll_write", "Poll write error: %s", err)
                     self._close_transports()
@@ -822,25 +1103,33 @@ class SerialManager(threading.Thread):
                         raw_pkt, addr = self.udp_sock.recvfrom(8192)
                         if addr[0] != self._active_ip:
                             continue
-                        self.last_udp_rx = time.time()
+                        self.last_udp_rx = time.monotonic()
                         self.udp_rx_bytes += len(raw_pkt)
                         if self.udp_warned or not self.udp_verified:
                             self.udp_warned = False
                             self.udp_verified = True
                             self._clear_log_throttle("udp_")
                             self._sync_clock()
-                            self._emit_link(
-                                f"WIFI: {self._active_ip}", "#00FFFF",
-                                f"WIFI UDP ({self._active_ip})", "#00FFFF",
-                            )
+                            if self._udp_failover_active:
+                                self._emit_link(
+                                    f"WIFI FAILOVER", "#00FFFF",
+                                    f"WIFI FAILOVER ({self._active_ip})", "#00FFFF",
+                                )
+                            else:
+                                self._emit_link(
+                                    f"WIFI: {self._active_ip}", "#00FFFF",
+                                    f"WIFI UDP ({self._active_ip})", "#00FFFF",
+                                )
                         self.udp_buffer += raw_pkt
                         lines, self.udp_buffer = self._drain_buffer_lines(self.udp_buffer, recover_frames=True)
-                        for line in lines:
-                            self._put_q(("RAW", line))
+                        if lines:
+                            self._in_flight_cmd = None
+                            for line in lines:
+                                self._put_q(("RAW", line))
                         if not self.cmd_queue.empty():
                             break
                 except socket.timeout:
-                    silence = time.time() - self.last_udp_rx
+                    silence = time.monotonic() - self.last_udp_rx
                     if not self.udp_warned and silence > UDP_NO_REPLY_TIMEOUT_SEC:
                         self.udp_warned = True
                         self._emit_link(
@@ -870,21 +1159,26 @@ class SerialManager(threading.Thread):
                     if waiting:
                         chunk = self.ser.read(waiting)
                         if chunk:
-                            self.last_serial_rx = time.time()
+                            self.last_serial_rx = time.monotonic()
+                            self._consecutive_write_timeouts = 0
                         self.serial_buffer += chunk
                         lines, self.serial_buffer = self._drain_buffer_lines(self.serial_buffer)
-                        for line in lines:
-                            self._put_q(("RAW", line))
-                    elif self.last_serial_rx and (time.time() - self.last_serial_rx) > USB_NO_REPLY_TIMEOUT_SEC:
+                        if lines:
+                            self._in_flight_cmd = None
+                            for line in lines:
+                                self._put_q(("RAW", line))
+                    elif self.last_serial_rx and (time.monotonic() - self.last_serial_rx) > USB_NO_REPLY_TIMEOUT_SEC:
                         self._log_rate_limited(
                             logging.WARNING,
                             "usb_watchdog",
                             "USB serial silent for %.0fs; recycling port",
-                            time.time() - self.last_serial_rx,
+                            time.monotonic() - self.last_serial_rx,
                         )
+                        self._usb_consecutive_failures += 1
                         self._close_transports()
                 except Exception as err:
                     self._log_rate_limited(logging.WARNING, "usb_read", "Serial read error: %s", err)
+                    self._usb_consecutive_failures += 1
                     self._close_transports()
 
         self._close_transports()
@@ -900,6 +1194,8 @@ class SerialManager(threading.Thread):
         self.udp_sock = None
         self.serial_buffer = b""
         self.udp_buffer = b""
+        self._in_flight_cmd = None
+        self._in_flight_since = 0.0
         self._flush_cmd_queue()
         if emit_disconnected:
             self._emit_link("LINK: OFF", "#FF0033", "DISCONNECTED", "#FF0033")
@@ -1083,6 +1379,7 @@ class RTSPAudioEngine(threading.Thread):
         self._last_err_key = ""
         self._last_err_ts = 0.0
         self._err_suppressed = 0
+        self._session_connected_at = 0.0
 
     def active_paths(self) -> set[Path]:
         """Return files currently being written so retention pruning never unlinks them."""
@@ -1354,12 +1651,16 @@ class RTSPAudioEngine(threading.Thread):
 
         backoff = 2.0
         while not self.stop_event.is_set():
+            self._session_connected_at = 0.0
             try:
                 self._notify_status("CONNECTING")
                 self.connect_and_stream()
                 backoff = 2.0
             except Exception as err:
                 if not self.stop_event.is_set():
+                    # Reset backoff if the previous session streamed cleanly for >= 15s
+                    if self._session_connected_at and (time.monotonic() - self._session_connected_at) >= 15.0:
+                        backoff = 2.0
                     err_text = str(err)
                     if "453" in err_text or "503" in err_text or "BUSY" in err_text.upper():
                         self._notify_status("STREAM BUSY")
@@ -1382,10 +1683,19 @@ class RTSPAudioEngine(threading.Thread):
 
     def connect_and_stream(self):
         self.udp_sock, self.rtcp_sock, rtp_port, rtcp_port = bind_rtp_rtcp_pair(self.preferred_rtp_port)
+        try:
+            self.udp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 262144)
+        except OSError:
+            pass
         self.udp_sock.settimeout(1.0)
         self.rtcp_sock.settimeout(0.0)  # Non-blocking drain to prevent ICMP Port Unreachable
 
         self.tcp_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self.tcp_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.tcp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        except OSError:
+            pass
         self.tcp_sock.settimeout(5.0)
         self.tcp_sock.connect((self.ip, self.rtsp_port))
 
@@ -1468,12 +1778,14 @@ class RTSPAudioEngine(threading.Thread):
 
         self._last_err_key = ""
         self._err_suppressed = 0
+        self._session_connected_at = time.monotonic()
         self._notify_status("CONNECTED")
-        last_ping = time.time()
-        last_rtp = time.time()
+        last_ping = time.monotonic()
+        last_rtp = time.monotonic()
+        missed_keepalives = 0
 
         while not self.stop_event.is_set():
-            now = time.time()
+            now = time.monotonic()
             if now - last_ping >= keepalive_interval:
                 ping_req = (
                     f"OPTIONS {base_url} RTSP/1.0\r\n"
@@ -1481,12 +1793,20 @@ class RTSPAudioEngine(threading.Thread):
                     f"Session: {self.session_id}\r\n"
                     f"User-Agent: LinScan\r\n\r\n"
                 )
-                self.tcp_sock.sendall(ping_req.encode("ascii"))
-                ping_status, _, _ = read_rtsp_response(self.tcp_sock, timeout=4.0)
-                if ping_status != 200:
-                    raise OSError(f"RTSP keep-alive failed (status {ping_status})")
-                self.cseq += 1
-                last_ping = time.time()
+                try:
+                    self.tcp_sock.sendall(ping_req.encode("ascii"))
+                    ping_status, _, _ = read_rtsp_response(self.tcp_sock, timeout=6.0)
+                    if ping_status != 200:
+                        raise OSError(f"RTSP keep-alive failed (status {ping_status})")
+                    self.cseq += 1
+                    missed_keepalives = 0
+                except socket.timeout:
+                    missed_keepalives += 1
+                    # Tolerate one slow BC-WF1 TCP keepalive if RTP audio is still flowing
+                    if missed_keepalives >= 2 or (time.monotonic() - last_rtp) > 3.0:
+                        raise
+                    self.cseq += 1
+                last_ping = time.monotonic()
 
             # Drain any incoming RTCP packets quietly
             if self.rtcp_sock:
@@ -1516,10 +1836,10 @@ class RTSPAudioEngine(threading.Thread):
                             payload_end -= pad_len
 
                     if payload_offset < payload_end:
-                        last_rtp = time.time()
+                        last_rtp = time.monotonic()
                         self._feed_audio_chunk(data[payload_offset:payload_end])
             except socket.timeout:
-                if time.time() - last_rtp > self.stall_timeout:
+                if time.monotonic() - last_rtp > self.stall_timeout:
                     raise OSError(f"No RTP audio packets for {self.stall_timeout:.0f}s")
                 continue
 
@@ -2742,11 +3062,41 @@ class VirtualScanner(tk.Tk):
                 self._ensure_rtsp_engine_state()
             top.destroy()
 
+        def run_auto_find():
+            udp_res_lbl.config(text="Scanning LAN on UDP 50536 for BCD536HP...", fg="#FFFF00")
+            rtsp_res_lbl.config(text="TCP 554 RTSP Audio: Waiting...", fg="#AAAAAA")
+
+            def _worker():
+                existing = [entry.get().strip()] if entry.get().strip() else []
+                found = discover_wifi_scanners(extra_ips=existing)
+                def _show():
+                    if not top.winfo_exists():
+                        return
+                    if found:
+                        ip_found, model_found = found[0]
+                        entry.delete(0, tk.END)
+                        entry.insert(0, ip_found)
+                        udp_res_lbl.config(
+                            text=f"Found {model_found} at {ip_found} — testing RTSP...",
+                            fg="#39FF14",
+                        )
+                        run_test()
+                    else:
+                        udp_res_lbl.config(
+                            text="No BCD536HP found on local /24 subnet (UDP 50536)",
+                            fg="#FF5555",
+                        )
+                        rtsp_res_lbl.config(text="TCP 554 RTSP Audio: Not tested", fg="#AAAAAA")
+                self.after(0, _show)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
         btn_f = tk.Frame(top, bg="#1a1a1a")
         btn_f.pack(pady=10)
-        tk.Button(btn_f, text="Test Wi-Fi", width=11, bg="#333333", fg="#00FFFF", font=(self.sans_family, 9, "bold"), command=run_test).pack(side=tk.LEFT, padx=5)
-        tk.Button(btn_f, text="Save", width=10, bg="#333333", fg="#39FF14", font=(self.sans_family, 9, "bold"), command=save_and_close).pack(side=tk.LEFT, padx=5)
-        tk.Button(btn_f, text="Cancel", width=10, bg="#333333", fg="#FFFFFF", font=(self.sans_family, 9, "bold"), command=top.destroy).pack(side=tk.LEFT, padx=5)
+        tk.Button(btn_f, text="Auto-Find", width=10, bg="#333333", fg="#FFD166", font=(self.sans_family, 9, "bold"), command=run_auto_find).pack(side=tk.LEFT, padx=4)
+        tk.Button(btn_f, text="Test Wi-Fi", width=10, bg="#333333", fg="#00FFFF", font=(self.sans_family, 9, "bold"), command=run_test).pack(side=tk.LEFT, padx=4)
+        tk.Button(btn_f, text="Save", width=8, bg="#333333", fg="#39FF14", font=(self.sans_family, 9, "bold"), command=save_and_close).pack(side=tk.LEFT, padx=4)
+        tk.Button(btn_f, text="Cancel", width=8, bg="#333333", fg="#FFFFFF", font=(self.sans_family, 9, "bold"), command=top.destroy).pack(side=tk.LEFT, padx=4)
         top.bind("<Return>", lambda e: save_and_close())
 
     def toggle_sd_record(self):
@@ -3135,6 +3485,23 @@ class VirtualScanner(tk.Tk):
             self.current_mod = parsed.modulation
 
     def process_serial_queue(self):
+        try:
+            self._process_serial_queue_tick()
+        except Exception as err:
+            logging.exception("Unexpected error in process_serial_queue: %s", err)
+        finally:
+            if self.winfo_exists():
+                self.after(50, self.process_serial_queue)
+
+    def _apply_cc_mode(self, mode: str):
+        if mode == "0":
+            self._set_cc_indicator("\u2B24 CC: OFF", "#555555")
+        elif mode == "1":
+            self._set_cc_indicator("\u2B24 CC: PRI", "#FF0000")
+        elif mode == "2":
+            self._set_cc_indicator("\u2B24 CC: DND", "#FFFF00")
+
+    def _process_serial_queue_tick(self):
         latest_sts = None
         latest_gsi = None
         now = time.time()
@@ -3153,6 +3520,16 @@ class VirtualScanner(tk.Tk):
                     text, color = item[1][0], item[1][1]
                     self.status_label.config(text=text, fg=color)
                     self._last_scan_state = None
+                    # Commit any in-progress call on link loss so durations never balloon while offline
+                    upper_txt = text.upper()
+                    if any(tok in upper_txt for tok in ("DISCONNECTED", "NO USB", "BUSY/ERR", "NO REPLY", "FAILED", "RESETTING")):
+                        if self.active_call:
+                            self.commit_log()
+                        self._set_alert_led("#1B2028")
+                        if self._last_sig != "SIG: □ □ □ □ □":
+                            self.sig_label.config(text="SIG: □ □ □ □ □", fg="#555555")
+                            self._last_sig = "SIG: □ □ □ □ □"
+                            self._last_sig_color = "#555555"
                 elif msg_type == "RAW":
                     line = item[1]
                     if line.startswith("STS,"):
@@ -3173,13 +3550,7 @@ class VirtualScanner(tk.Tk):
                                 pass
                     elif line.startswith("CLC,"):
                         try:
-                            mode = line.split(",")[1].strip()
-                            if mode == "0":
-                                self._set_cc_indicator("\u2B24 CC: OFF", "#555555")
-                            elif mode == "1":
-                                self._set_cc_indicator("\u2B24 CC: PRI", "#FF0000")
-                            elif mode == "2":
-                                self._set_cc_indicator("\u2B24 CC: DND", "#FFFF00")
+                            self._apply_cc_mode(line.split(",")[1].strip())
                         except Exception:
                             pass
             except queue.Empty:
@@ -3191,6 +3562,12 @@ class VirtualScanner(tk.Tk):
             if parsed_gsi:
                 self.latest_gsi = parsed_gsi
                 self.latest_gsi_time = now
+                if parsed_gsi.vol is not None and not self.vol_dragging and (now - self.last_vol_change > 1.0):
+                    self.vol_slider.set(parsed_gsi.vol)
+                if parsed_gsi.sql is not None and not self.sql_dragging and (now - self.last_sql_change > 1.0):
+                    self.sql_slider.set(parsed_gsi.sql)
+                if parsed_gsi.cc_mode:
+                    self._apply_cc_mode(parsed_gsi.cc_mode)
 
         # Process STS first so new calls open before merging GSI metadata from the same poll cycle.
         if latest_sts:
@@ -3216,7 +3593,6 @@ class VirtualScanner(tk.Tk):
         if self.web_enabled and (now - self._last_web_sync >= 0.4):
             self._last_web_sync = now
             self._refresh_web_snapshot()
-        self.after(50, self.process_serial_queue)
 
     def is_numeric_or_empty(self, s: str) -> bool:
         return s == "" or s.isdigit()

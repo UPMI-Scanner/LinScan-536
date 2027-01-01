@@ -472,6 +472,78 @@ class TestWebServerAndStateHelpers(unittest.TestCase):
             self.assertIsNone(res)
             self.assertEqual(app.sent, [])
 
+    def test_drain_buffer_lines_multiline_gsi_and_errors(self):
+        mgr = linscan_536.SerialManager(queue.Queue())
+        # Real BCD536HP wire format: embedded CR after every XML tag, split across 2 chunks
+        chunk1 = (
+            b'GSI,<XML>,\r<?xml version="1.0" encoding="utf-8"?>\r'
+            b'<ScannerInfo Mode="Trunk Scan" V_Screen="trunk_scan">\r'
+            b'  <System Name="MPSCS" />\r'
+            b'  <Site Name="Iron Mountain" Mod="NFM" />\r'
+        )
+        chunk2 = (
+            b'  <SiteFrequency Freq=" 853.4500MHz" />\r'
+            b'  <DualWatch PRI="Off" CC="DND" WX="Off" />\r'
+            b'  <Property VOL="12" SQL="7" Sig="3" P25Status="P25" Mute="Unmute" />\r'
+            b'</ScannerInfo>\rSTS,011000,TEST,,1,0,0,0,2\r'
+        )
+        lines1, rem1 = mgr._drain_buffer_lines(chunk1, recover_frames=True)
+        self.assertEqual(lines1, [])
+        self.assertTrue(rem1.startswith(b"GSI,<XML>,"))
+
+        lines2, rem2 = mgr._drain_buffer_lines(rem1 + chunk2, recover_frames=True)
+        self.assertEqual(rem2, b"")
+        self.assertEqual(len(lines2), 2)
+        self.assertTrue(lines2[0].startswith("GSI,<XML>,"))
+        self.assertEqual(lines2[1], "STS,011000,TEST,,1,0,0,0,2")
+
+        parsed = linscan_536.parse_gsi_xml(lines2[0])
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed.system, "MPSCS")
+        self.assertEqual(parsed.site, "Iron Mountain")
+        self.assertEqual(parsed.modulation, "NFM")
+        self.assertEqual(parsed.frequency, "853.4500 MHz")
+        self.assertEqual(parsed.vol, 12)
+        self.assertEqual(parsed.sql, 7)
+        self.assertEqual(parsed.cc_mode, "2")
+        self.assertEqual(parsed.rssi, 3)
+        self.assertTrue(parsed.squelch_open)
+
+        # Short non-XML GSI error reply must not block waiting for </ScannerInfo>
+        err_lines, err_rem = mgr._drain_buffer_lines(b"GSI,ERR\rSTS,011000,OK\r", recover_frames=True)
+        self.assertEqual(err_lines, ["GSI,ERR", "STS,011000,OK"])
+        self.assertEqual(err_rem, b"")
+
+    def test_serial_manager_udp_failover_probe(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        stop = threading.Event()
+
+        def _responder():
+            srv.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    data, addr = srv.recvfrom(1024)
+                    if data.startswith(b"MDL"):
+                        srv.sendto(b"MDL,BCD536HP\r", addr)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+
+        t = threading.Thread(target=_responder, daemon=True)
+        t.start()
+        try:
+            mgr = linscan_536.SerialManager(queue.Queue(), scanner_ip="127.0.0.1", udp_port=port)
+            self.assertTrue(mgr._probe_udp_reachable("127.0.0.1", port, timeout=1.0))
+            self.assertFalse(mgr._probe_udp_reachable("", port, timeout=0.2))
+        finally:
+            stop.set()
+            srv.close()
+            t.join(timeout=1.0)
+
     def test_lcd_color_presets_valid_and_distinct(self):
         presets = linscan_536.LCD_COLOR_PRESETS
         self.assertGreaterEqual(len(presets), 15)

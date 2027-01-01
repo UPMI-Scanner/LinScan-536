@@ -8,9 +8,12 @@ DESKTOP_DIR="$HOME/.local/share/applications"
 
 sudo apt update && sudo apt install -y python3 python3-tk python3-serial ffmpeg xdg-utils
 
-# Scope udev permissions strictly to Uniden USB Vendor ID (0x1965) instead of all serial devices.
-echo 'SUBSYSTEM=="tty", ATTRS{idVendor}=="1965", MODE="0660", GROUP="dialout", TAG+="uaccess"' \
-  | sudo tee /etc/udev/rules.d/99-uniden-scanner.rules >/dev/null
+# Scope udev permissions strictly to Uniden USB Vendor ID (0x1965):
+# - Grant dialout/uaccess access, prevent ModemManager probing, and disable USB autosuspend
+cat <<'RULES' | sudo tee /etc/udev/rules.d/99-uniden-scanner.rules >/dev/null
+ACTION=="add|change", SUBSYSTEM=="usb", ATTR{idVendor}=="1965", MODE="0660", GROUP="dialout", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1", TEST=="power/control", ATTR{power/control}="on"
+ACTION=="add|change", SUBSYSTEM=="tty", ATTRS{idVendor}=="1965", MODE="0660", GROUP="dialout", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"
+RULES
 sudo udevadm control --reload-rules && sudo udevadm trigger
 
 mkdir -p "$APP_DIR" "$BIN_DIR" "$HOME/LinScan_Audio" "$DESKTOP_DIR"
