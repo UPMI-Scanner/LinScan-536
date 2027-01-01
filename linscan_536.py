@@ -56,25 +56,40 @@ MAX_LOG_ROWS = 1000
 MAX_HISTORY_ROWS = 2500
 MAX_UID_ROWS = 2000
 
-# Authentic backlit + night-mode LCD presets: (name, lcd_bg, lcd_fg, button_fg)
+# Curated backlit + night-mode LCD presets (matching LinScan-OP25's 28 themes):
+# (name, lcd_bg, lcd_fg, button_fg)
 LCD_COLOR_PRESETS: tuple[tuple[str, str, str, str], ...] = (
-    ("Ice White", "#DCE5EE", "#091009", "#DCE5EE"),
-    ("Amber", "#FFB347", "#1A0E00", "#FFB347"),
-    ("Classic Green", "#48E038", "#061406", "#48E038"),
-    ("Cyan", "#5CE6E6", "#041818", "#5CE6E6"),
-    ("Rose", "#F2A8C2", "#1E0710", "#F2A8C2"),
-    ("Sky Blue", "#8FC8F2", "#061320", "#8FC8F2"),
-    ("Warm Gold", "#F6E05E", "#1A1500", "#F6E05E"),
-    ("Tangerine", "#FF8C42", "#1C0A00", "#FF8C42"),
-    ("Crimson Red", "#F06464", "#1A0404", "#F06464"),
-    ("Lavender", "#C4A1FF", "#120624", "#C4A1FF"),
-    ("Mint", "#A3F7BF", "#071A0E", "#A3F7BF"),
-    ("Retro Olive", "#B8C49A", "#151B0D", "#B8C49A"),
-    ("Night Green", "#0B140B", "#39FF14", "#39FF14"),
-    ("Night Amber", "#140E06", "#FFB000", "#FFB000"),
-    ("Night Cyan", "#061318", "#00E5FF", "#00E5FF"),
-    ("Night Red", "#160707", "#FF4444", "#FF4444"),
-    ("Night White", "#0D1016", "#E8F0FA", "#E8F0FA"),
+    # Classic backlit scanner LCDs
+    ("Classic Green", "#39FF14", "#000000", "#39FF14"),
+    ("Classic Amber", "#FFA500", "#000000", "#FFA500"),
+    ("Classic Cyan", "#00FFFF", "#000000", "#00FFFF"),
+    ("Gold", "#FFD700", "#000000", "#FFD700"),
+    ("Sky Blue", "#87CEFA", "#000000", "#87CEFA"),
+    ("Coral Red", "#FF7F7F", "#000000", "#FF7F7F"),
+    ("Mint Green", "#98FB98", "#000000", "#98FB98"),
+    ("Lavender", "#DDA0DD", "#000000", "#DDA0DD"),
+    ("Lime", "#D4E157", "#000000", "#D4E157"),
+    ("Soft Pink", "#FFB6C1", "#000000", "#FFB6C1"),
+    ("Paper White", "#F5F5F5", "#000000", "#F5F5F5"),
+    ("Cool Silver", "#C0C0C0", "#000000", "#C0C0C0"),
+    # Additional backlit classic scanner LCDs
+    ("Uniden Blue", "#33A1FF", "#000000", "#33A1FF"),
+    ("Retro Sage LCD", "#9BBC0F", "#0F380F", "#9BBC0F"),
+    ("Indiglo Seafoam", "#B2F5EA", "#062825", "#B2F5EA"),
+    ("Electric Turquoise", "#40E0D0", "#000000", "#40E0D0"),
+    ("Sunset Peach", "#FFAB76", "#1F0F00", "#FFAB76"),
+    ("Ice Blue", "#D6F1FF", "#001F3F", "#D6F1FF"),
+    ("Magenta Glow", "#FF6EC7", "#1A0014", "#FF6EC7"),
+    ("Backlit Yellow", "#FFF176", "#1A1A00", "#FFF176"),
+    # Night / dark-mode high-contrast scanner LCDs
+    ("Night Vision Green", "#071A0A", "#39FF14", "#39FF14"),
+    ("Night Amber CRT", "#1A0F00", "#FFB000", "#FFB000"),
+    ("Night Red Cockpit", "#1A0505", "#FF453A", "#FF453A"),
+    ("Midnight Cyan", "#04151F", "#00E5FF", "#00E5FF"),
+    ("Police Cruiser Blue", "#06142E", "#64B5F6", "#64B5F6"),
+    ("Stealth OLED White", "#0B0B0D", "#F0F4F8", "#F0F4F8"),
+    ("Ultraviolet Night", "#140A24", "#D580FF", "#D580FF"),
+    ("Tactical Olive", "#151D10", "#B8E986", "#B8E986"),
 )
 
 UID_REGEX = re.compile(r"UID\s*[:\s]\s*([A-Za-z0-9_\-\. ]+)", re.IGNORECASE)
@@ -2181,8 +2196,18 @@ class VirtualScanner(tk.Tk):
                     config = json.load(f)
                     raw_ip = str(config.get("scanner_ip", "")).strip()
                     self.scanner_ip = validate_scanner_ip(raw_ip) or ""
-                    loaded_color = int(config.get("lcd_color_idx", 0))
-                    self.current_color_idx = loaded_color % len(self.lcd_colors)
+                    color_name = config.get("lcd_color_name")
+                    matched_idx = None
+                    if isinstance(color_name, str):
+                        for idx, (tname, *_rest) in enumerate(self.lcd_presets):
+                            if tname == color_name:
+                                matched_idx = idx
+                                break
+                    if matched_idx is not None:
+                        self.current_color_idx = matched_idx
+                    else:
+                        loaded_color = int(config.get("lcd_color_idx", 0))
+                        self.current_color_idx = loaded_color % len(self.lcd_colors)
                     self.prefer_udp_control = bool(config.get("prefer_udp_control", False))
                     self.web_port = int(config.get("web_port", 8080))
                     self.retention_days = int(config.get("retention_days", 7))
@@ -2208,6 +2233,7 @@ class VirtualScanner(tk.Tk):
             config = {
                 "scanner_ip": self.scanner_ip,
                 "lcd_color_idx": self.current_color_idx,
+                "lcd_color_name": self.lcd_presets[self.current_color_idx][0],
                 "prefer_udp_control": self.prefer_udp_control,
                 "web_port": self.web_port,
                 "retention_days": self.retention_days,
@@ -2767,11 +2793,16 @@ class VirtualScanner(tk.Tk):
             activebackground="#1E56C5", activeforeground="#FFFFFF",
             font=(self.sans_family, 9, "bold"),
         )
-        for idx, (name, _bg, _fg, badge) in enumerate(self.lcd_presets):
-            prefix = "✓ " if idx == self.current_color_idx else "   "
+        for idx, (name, bg, fg, _badge) in enumerate(self.lcd_presets):
+            if idx in (12, 20):
+                menu.add_separator()
+            prefix = "● " if idx == self.current_color_idx else "   "
             menu.add_command(
-                label=f"{prefix}● {name}",
-                foreground=badge,
+                label=f"{prefix}{idx + 1:02d}. {name}",
+                background=bg,
+                foreground=fg,
+                activebackground=fg,
+                activeforeground=bg,
                 command=lambda i=idx: self.set_lcd_color(i),
             )
         try:

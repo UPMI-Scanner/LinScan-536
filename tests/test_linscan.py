@@ -546,9 +546,12 @@ class TestWebServerAndStateHelpers(unittest.TestCase):
 
     def test_lcd_color_presets_valid_and_distinct(self):
         presets = linscan_536.LCD_COLOR_PRESETS
-        self.assertGreaterEqual(len(presets), 15)
+        self.assertEqual(len(presets), 28)
         names = [p[0] for p in presets]
         self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(presets[0][0], "Classic Green")
+        self.assertEqual(presets[20][0], "Night Vision Green")
+        self.assertEqual(presets[-1][0], "Tactical Olive")
         for name, bg, fg, badge in presets:
             self.assertTrue(name)
             for col in (bg, fg, badge):
